@@ -13,6 +13,7 @@ from __future__ import annotations
 # Standard
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Optional, ParamSpec, TypeVar, cast
 import threading
 
@@ -32,6 +33,7 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.distributed.internal_api import L2StoreResult
 from lmcache.v1.distributed.l2_adapters.base import (
+    AdapterUsage,
     L2AdapterInterface,
     L2TaskId,
 )
@@ -83,6 +85,9 @@ _FDP_SLOT_REUSE_POLICIES = frozenset(
         _FDP_SLOT_REUSE_POLICY_PID_AFFINITY,
     }
 )
+# Segment size when slot size classes are on and slot_bytes is omitted: it only
+# bounds the largest object, so it need not match the registered sizes.
+_DEFAULT_SIZE_CLASS_SLOT_BYTES = 256 * 1024 * 1024
 _FDP_CACHE_SALT_BUCKET_SEPARATOR = ":"
 _FDP_CACHE_SALT_FALLBACK_BUCKET_SAMPLE_LIMIT = 64
 
@@ -251,6 +256,7 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
         num_store_workers: int = 2,
         num_lookup_workers: int = 1,
         num_load_workers: int = 4,
+        slot_size_classes_enabled: bool = False,
     ):
         """Initialize raw-block MP adapter configuration.
 
@@ -295,6 +301,11 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             num_store_workers: Number of store worker threads.
             num_lookup_workers: Number of lookup worker threads.
             num_load_workers: Number of load worker threads.
+            slot_size_classes_enabled: Let objects of one exact size share a
+                slot at fixed sub-slot offsets; ``slot_bytes`` is then the
+                segment size (the largest object it holds) and defaults to
+                256 MiB in ``from_dict``. Requires clearing the metadata region
+                before turning it off again.
         """
         super().__init__()
         self.device_path = device_path
@@ -355,6 +366,7 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
         self.num_store_workers = int(num_store_workers)
         self.num_lookup_workers = int(num_lookup_workers)
         self.num_load_workers = int(num_load_workers)
+        self.slot_size_classes_enabled = bool(slot_size_classes_enabled)
 
     @classmethod
     def from_dict(cls, d: dict) -> "RawBlockL2AdapterConfig":
@@ -369,7 +381,11 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
         if not bool(d.get("persist_enabled", True)):
             raise ValueError("raw_block requires persist_enabled=true")
 
-        slot_bytes = d.get("slot_bytes")
+        slot_size_classes_enabled = bool(d.get("slot_size_classes_enabled", False))
+        slot_bytes = d.get(
+            "slot_bytes",
+            _DEFAULT_SIZE_CLASS_SLOT_BYTES if slot_size_classes_enabled else None,
+        )
         if not isinstance(slot_bytes, int) or slot_bytes <= 0:
             raise ValueError("slot_bytes must be a positive integer")
 
@@ -466,6 +482,7 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             num_store_workers=worker_counts["num_store_workers"],
             num_lookup_workers=worker_counts["num_lookup_workers"],
             num_load_workers=worker_counts["num_load_workers"],
+            slot_size_classes_enabled=slot_size_classes_enabled,
         )
 
     @classmethod
@@ -475,7 +492,8 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             "raw_block L2 adapter config fields:\n"
             "- device_path (str): raw device or file path (required)\n"
             "- slot_bytes (int): slot size in bytes, aligned to block_align "
-            "(required)\n"
+            "(required; with slot_size_classes_enabled the segment size, the "
+            "largest object it holds, default 256MiB)\n"
             "- capacity_bytes (int): optional usable capacity cap "
             "(default 0 = device size)\n"
             "- use_odirect (bool): enable O_DIRECT raw I/O (default true)\n"
@@ -521,7 +539,10 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             "identifier for metadata checkpoints; requires io_uring_cmd\n"
             "- num_store_workers (int): store worker threads (default 2)\n"
             "- num_lookup_workers (int): lookup worker threads (default 1)\n"
-            "- num_load_workers (int): load worker threads (default 4)"
+            "- num_load_workers (int): load worker threads (default 4)\n"
+            "- slot_size_classes_enabled (bool): let objects of one exact size "
+            "share a slot at fixed sub-slot offsets (default false; clear the "
+            "metadata region before turning it off again)"
         )
 
     def to_core_config(self) -> RawBlockCoreConfig:
@@ -550,6 +571,7 @@ class RawBlockL2AdapterConfig(L2AdapterConfigBase):
             fdp_slot_affinity_enabled=(
                 self.fdp_slot_reuse_policy == _FDP_SLOT_REUSE_POLICY_PID_AFFINITY
             ),
+            slot_size_classes_enabled=self.slot_size_classes_enabled,
         )
 
 
@@ -611,6 +633,13 @@ class RawBlockL2Adapter(L2AdapterInterface):
         self._fdp_cache_salt_fallback_count = 0
         self._fdp_cache_salt_fallback_bucket_samples: set[str] = set()
         self._fdp_fallback_warning_emitted = False
+        self._slot_size_classes_enabled = config.slot_size_classes_enabled
+        # Metadata pressure raises usage to at least the eviction watermark.
+        self._pressure_watermark = (
+            config.eviction_config.trigger_watermark
+            if config.eviction_config is not None
+            else 1.0
+        )
 
         try:
             self._core = RawBlockCore(config.to_core_config())
@@ -645,7 +674,8 @@ class RawBlockL2Adapter(L2AdapterInterface):
             self._max_capacity_bytes = int(
                 self._core.report_status().get("usable_capacity_bytes", 0)
             )
-            self._seed_usage_from_core_snapshot()
+            if not self._slot_size_classes_enabled:
+                self._seed_usage_from_core_snapshot()
 
             self._store_efd = create_event_notifier()
             self._lookup_efd = create_event_notifier()
@@ -835,6 +865,9 @@ class RawBlockL2Adapter(L2AdapterInterface):
     def delete(self, keys: list[ObjectKey]) -> None:
         """Delete keys from raw-block L2 and notify listeners for removals."""
         encoded_keys = [encode_object_key(key).encoded for key in keys]
+        if self._slot_size_classes_enabled:
+            self._delete_packed(keys, encoded_keys)
+            return
         metas = self._core.get_metadata_many(encoded_keys)
         deleted_bitmap = self._core.delete_many(encoded_keys, force=False)
         deleted_keys: list[ObjectKey] = []
@@ -857,12 +890,40 @@ class RawBlockL2Adapter(L2AdapterInterface):
         if not keys:
             return
         try:
-            slot_bytes = int(self._core.slot_bytes)
-            listener.on_l2_keys_stored(keys, [slot_bytes] * len(keys))
+            if self._slot_size_classes_enabled:
+                metas = self._core.get_metadata_many(
+                    [encode_object_key(key).encoded for key in keys]
+                )
+                sizes = [
+                    0 if meta is None else self._core.object_stride(meta.size)
+                    for meta in metas
+                ]
+            else:
+                sizes = [int(self._core.slot_bytes)] * len(keys)
+            listener.on_l2_keys_stored(keys, sizes)
         except Exception as e:
             logger.warning(
                 "RawBlockL2Adapter listener recovery bootstrap failed: %s", e
             )
+
+    def get_usage(self) -> AdapterUsage:
+        """Return usage; with slot size classes, physical slot occupancy.
+
+        Returns:
+            The base-class byte totals without size classes. With them, the
+            core's occupancy and per-salt shares, raised by checkpoint-index
+            pressure (see ``RawBlockCore.size_class_usage``).
+        """
+        if not self._slot_size_classes_enabled:
+            return super().get_usage()
+        capacity, total, by_salt = self._core.size_class_usage(self._pressure_watermark)
+        return AdapterUsage(
+            total_bytes_used=total,
+            total_capacity_bytes=capacity,
+            bytes_by_cache_salt=MappingProxyType(
+                {salt: used for salt, used in by_salt.items() if used > 0}
+            ),
+        )
 
     def get_memory_tags(self) -> MemoryTags:
         """Return local storage tags; remote when the adapter is shared."""
@@ -1273,11 +1334,21 @@ class RawBlockL2Adapter(L2AdapterInterface):
 
             - task success for the whole batch
             - newly stored object keys
-            - raw-block slot byte charges aligned with the newly stored keys
+            - raw-block slot byte charges aligned with the newly stored keys;
+              with slot size classes, their committed payload lengths, each
+              newly stored key listed once, as the core committed it
         """
         specs = [encode_object_key(key) for key in keys]
         placement_ids = self._assign_fdp_placement_ids(keys)
         put_result = self._core.put_many(specs, objects, placement_ids=placement_ids)
+        if self._slot_size_classes_enabled:
+            committed = put_result.committed
+            assert committed is not None
+            return (
+                all(put_result.results),
+                [keys[index] for index, _ in committed],
+                [payload_len for _, payload_len in committed],
+            )
         stored_encoded = set(put_result.stored_keys)
         slot_bytes = int(self._core.slot_bytes)
         stored_keys: list[ObjectKey] = []
@@ -1311,7 +1382,14 @@ class RawBlockL2Adapter(L2AdapterInterface):
             event_fd = self._store_efd
         if stored_keys:
             try:
-                self._notify_keys_stored(stored_keys, stored_sizes)
+                if self._slot_size_classes_enabled:
+                    # Usage comes from the core; keep the base counters unused.
+                    self._publish_keys_stored(
+                        stored_keys,
+                        [self._core.object_stride(size) for size in stored_sizes],
+                    )
+                else:
+                    self._notify_keys_stored(stored_keys, stored_sizes)
             except Exception as e:
                 logger.warning("RawBlockL2Adapter store notification failed: %s", e)
         self._signal_event_fd(event_fd)
@@ -1358,6 +1436,13 @@ class RawBlockL2Adapter(L2AdapterInterface):
 
     def _on_quarantine(self, encoded_keys: list[str]) -> None:
         """Refresh capacity and notify eviction listeners about removed slot owners."""
+        if self._slot_size_classes_enabled:
+            # Capacity and usage come from the core with size classes.
+            if encoded_keys:
+                self._publish_deleted_safely(
+                    [decode_object_key(key) for key in encoded_keys], "quarantine"
+                )
+            return
         with self._usage_lock:
             self._max_capacity_bytes = self._core.report_status()[
                 "usable_capacity_bytes"
@@ -1370,6 +1455,20 @@ class RawBlockL2Adapter(L2AdapterInterface):
                 logger.warning(
                     "RawBlockL2Adapter quarantine notification failed: %s", e
                 )
+
+    def _delete_packed(self, keys: list[ObjectKey], encoded_keys: list[str]) -> None:
+        """Delete keys with slot size classes; usage comes from the core."""
+        deleted = self._core.delete_many(encoded_keys, force=False)
+        deleted_keys = [key for key, ok in zip(keys, deleted, strict=True) if ok]
+        if deleted_keys:
+            self._publish_deleted_safely(deleted_keys, "delete")
+
+    def _publish_deleted_safely(self, keys: list[ObjectKey], cause: str) -> None:
+        """Publish deletions to listeners without base-class byte accounting."""
+        try:
+            self._publish_keys_deleted(keys)
+        except Exception as e:
+            logger.warning("RawBlockL2Adapter %s notification failed: %s", cause, e)
 
     def _finish_load_task(
         self, task_id: L2TaskId, bitmap_size: int, future: Future[Any]

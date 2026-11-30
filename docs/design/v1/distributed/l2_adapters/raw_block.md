@@ -197,6 +197,88 @@ The on-device format is intentionally unchanged by the MP adapter work.
 Recovered keys are exposed to the shared L2 eviction policy on adapter startup,
 so reclaimed slots come from global L2 eviction or explicit `delete()` calls.
 
+## Slot Size Classes
+
+Opt-in (`slot_size_classes_enabled`, default false; off runs the code paths
+above unchanged). Object sizes are unknown until engines register, and without
+size classes `slot_bytes` must cover the largest of them from the start. With
+size classes a slot is a fixed *segment* of `slot_bytes`, 256 MiB when omitted:
+it only bounds the largest object, so models registered later, with other or
+larger sizes up to `slot_bytes`, are stored without a restart. On the MP path
+the sizes reaching raw-block are a small fixed set, so exact-size classes
+inside segments let several sizes share one device without a general
+allocator. Larger segments pack worse (a partly filled segment takes one size
+only), so raise `slot_bytes` only for objects above the default; devices with
+few segments gain less. Keeping a device's existing `slot_bytes` keeps its
+cache on upgrade; any other value, including the default, is a geometry change
+that needs the metadata region cleared first.
+
+- **Layout.** Stride `s = header_bytes + round_up(payload_len, block_align)`.
+  A slot in use is a *segment* of one class holding `k = slot_bytes // s`
+  sub-slots at `slot_offset + j * s`. Every stride with `k = 1` shares one
+  *whole-slot* class, so large objects reuse slots exactly as before. The
+  checkpoint format is unchanged: entries already carry `offset` and `size`.
+- **Allocation.** A free sub-slot of the class in a segment of the request's
+  cache salt (FDP placement match first, then most recent); else a whole slot
+  from the existing allocator; else a sub-slot in another salt's segment; else
+  the store fails. Deletes and failed or cancelled stores free one sub-slot.
+- **Invariant.** A slot changes class only when no selectable checkpoint copy
+  lists an entry in it. Within a class every write is a same-offset reuse,
+  which is the existing layout's case, so recovery never accepts an entry whose
+  bytes another class wrote. Per container the core keeps the slots named by
+  its last successful checkpoint plus every attempt since (a write reported
+  failed may have landed); the attempt's slots are published under the core
+  lock when the snapshot is copied. Writers are serialized by a checkpoint
+  lock, and `close()` writes the final checkpoint and closes the device while
+  holding it.
+- **Parking.** An emptied segment named by either set is parked (still serving
+  its class) and returns to the allocator after a successful checkpoint leaves
+  it in neither set, i.e. two checkpoints taken after it emptied. While such a
+  segment exists metadata counts as dirty. A store blocked by parked segments
+  fails at once and wakes a forced checkpoint (writes even when clean, at most
+  once per second, repeated while a slot that blocked a store is still parked;
+  after a write error retried once per interval); waiting in the store worker
+  would hold the L1 read lease across checkpoint I/O.
+- **Startup.** Both copies are read; each is absent (bytes read, magic or CRC
+  mismatch), valid, or unknown (I/O error after three attempts, or a valid copy
+  with another magic or version). Unknown refuses to start: any repair either
+  overwrites a copy that may hold the newest cache or lets writes proceed
+  without knowing what it names. The sequence continues from the newest valid
+  copy. Every slot a valid copy names stays gated; slots without a surviving
+  entry become parked segments. Copies that disagree only at a slot base (a
+  device written without size classes) make that slot whole-slot only; a
+  disagreement inside a slot comes only from a corrupt copy and holds the slot.
+  When nothing is loaded (`load_checkpoint_on_init=false`, or a `device_path`
+  alias), named slots keep their class and never trigger forced checkpoints
+  until this run has successfully written both containers (the unloaded copies
+  are then gone), so an idle run writes nothing. A segment hands out never-used
+  sub-slots with a cursor that skips recovered occupants, and reuses freed ones
+  last-in first-out, so a sparse segment holds no free list.
+- **Recovery checks.** Before header verification, and also with verification
+  off: positive size, decodable key, slot below `next_slot`, offset on a
+  sub-slot of the entry's class; a slot whose entries mix classes or share an
+  offset loses all of them.
+- **Checkpoint budget.** Each entry's record is prepared outside the core lock
+  before reserving and charged to the budget at reservation, so the index
+  never exceeds one container and a checkpoint assembles its payload from
+  immutable records outside the lock. Usage reports at least `capacity *
+  committed index bytes / container`; a refused record raises usage (total and
+  the requesting salt when it has committed records) to the eviction watermark
+  until it fits the committed index; salts without records share one global
+  threshold, so the state stays bounded. The budget is checked with a bound on
+  the record (largest offset width) before any allocator state is touched.
+  Refusals caused by in-flight reservations do not evict, and a record larger
+  than an empty container is refused without pressure. A rolled-back
+  (uncommitted) store does not mark metadata dirty, so a load-off run with no
+  successful store never supersedes the older copies.
+- **Usage.** Segments with committed entries times `slot_bytes`; per salt, a
+  segment's `slot_bytes` split evenly among its entries with the remainder to
+  the smallest salt. Listeners get the stride as the stored size.
+- **Quarantine.** A payload media error retires the slot but drops only the
+  entries overlapping the failed read.
+- **Downgrade.** Clearing the metadata region is required: the default
+  allocator would treat a slot holding only interior entries as free.
+
 ## Configuration
 
 The MP adapter is configured through `--l2-adapter` JSON:
@@ -219,7 +301,8 @@ The MP adapter is configured through `--l2-adapter` JSON:
   "meta_verify_on_load": true,
   "num_store_workers": 2,
   "num_lookup_workers": 1,
-  "num_load_workers": 4
+  "num_load_workers": 4,
+  "slot_size_classes_enabled": false
 }
 ```
 

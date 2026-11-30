@@ -517,6 +517,17 @@ class L2AdapterInterface(ABC):
                     self._bytes_by_cache_salt.pop(salt, None)
                 else:
                     self._bytes_by_cache_salt[salt] = new_total
+        self._publish_keys_deleted(keys)
+
+    def _publish_keys_deleted(self, keys: list[ObjectKey]) -> None:
+        """Publish delete notifications without touching byte accounting.
+
+        For adapters that report usage themselves instead of through the
+        base-class counters.
+
+        Args:
+            keys: The deleted object keys.
+        """
         for listener in self._listeners:
             listener.on_l2_keys_deleted(keys)
         self._event_bus.publish(
