@@ -7,10 +7,11 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional
 import ctypes
 import json
+import math
 import struct
 import threading
 import time
@@ -35,6 +36,7 @@ from lmcache.v1.distributed.l2_adapters.raw_block.io_engine import (
 )
 from lmcache.v1.distributed.l2_adapters.raw_block.key_codec import (
     RawBlockKeySpec,
+    decode_object_key,
     object_key_slot_identity,
 )
 from lmcache.v1.distributed.utils import (
@@ -42,7 +44,7 @@ from lmcache.v1.distributed.utils import (
     TORCH_DTYPE_TO_STR_DTYPE,
     DiskCacheMetadata,
 )
-from lmcache.v1.memory_management import MemoryFormat, MemoryObj
+from lmcache.v1.memory_management import MemoryFormat, MemoryObj, MemoryObjMetadata
 
 logger = init_logger(__name__)
 
@@ -60,6 +62,15 @@ _MAX_FIXED_BUFFER_REGION_BYTES = 1 << 30
 DEFAULT_RECOVERY_READ_THREADS = 8
 # Warn once when a checkpoint payload uses this share of one metadata copy.
 _META_USAGE_WARN_RATIO = 0.8
+# Size classes refuse to start on a metadata copy that stays unreadable after
+# this many reads: without its contents the gate cannot know which slots it
+# names.
+_META_READ_ATTEMPTS = 3
+# Size class of every stride that fills a slot alone (k = 1).
+_WHOLE_SLOT_CLASS = 0
+# Class of a slot whose checkpoint copies disagree inside the slot: it takes no
+# writes until neither copy names it.
+_HELD_CLASS = -1
 
 
 def round_up(x: int, align: int) -> int:
@@ -116,6 +127,7 @@ class RawBlockCoreConfig:
     use_uring_cmd: bool = False
     meta_checkpoint_placement_id: PlacementId = None
     fdp_slot_affinity_enabled: bool = False
+    slot_size_classes_enabled: bool = False
 
 
 @dataclass
@@ -144,11 +156,47 @@ class _Inflight:
 
 
 @dataclass(frozen=True)
+class _PreparedRecord:
+    """A checkpoint record prepared before its object's offset is known."""
+
+    salt: str
+    payload_len: int
+    # The record is ``head + str(offset) + tail``, with a leading separator.
+    head: bytes
+    tail: bytes
+
+
+@dataclass
+class _Segment:
+    """A slot holding objects of one size class at fixed sub-slot offsets."""
+
+    # Sub-slot stride, ``_WHOLE_SLOT_CLASS`` or ``_HELD_CLASS``.
+    cls: int
+    home_salt: str
+    free: list[int]
+    # Sub-slot index -> (encoded key, cache salt) of a reservation or entry.
+    owners: dict[int, tuple[str, str]] = field(default_factory=dict)
+    # Cache salt -> number of committed entries.
+    committed: dict[str, int] = field(default_factory=dict)
+    # Parked after emptying in this run, so checkpoints keep running.
+    emptied: bool = False
+    # Named by a copy that a load-off run did not load: kept for the run.
+    pinned: bool = False
+    retired: bool = False
+    # With FDP slot affinity: (class, home salt, placement id) it is listed
+    # under while open.
+    placement_key: tuple[int, str, int] | None = None
+
+
+@dataclass(frozen=True)
 class RawBlockPutManyResult:
     """Result of a RawBlockCore batched write."""
 
     results: list[bool]
     stored_keys: list[str]
+    # Slot size classes only: (request index, payload length) of each newly
+    # committed key.
+    committed: list[tuple[int, int]] = field(default_factory=list)
 
 
 class RawBlockCore:
@@ -194,6 +242,7 @@ class RawBlockCore:
         self.io_engine = normalize_raw_block_io_engine(config.io_engine)
         self.use_uring_cmd = bool(config.use_uring_cmd)
         self.fdp_slot_affinity_enabled = bool(config.fdp_slot_affinity_enabled)
+        self.slot_size_classes_enabled = bool(config.slot_size_classes_enabled)
         self.meta_checkpoint_placement_id = normalize_raw_block_placement_ids(
             [config.meta_checkpoint_placement_id],
             1,
@@ -276,6 +325,40 @@ class RawBlockCore:
         self._meta_stop_evt = threading.Event()
         self._meta_thread: Optional[threading.Thread] = None
 
+        if self.slot_size_classes_enabled:
+            # Slot size classes: see "Slot Size Classes" in
+            # docs/design/v1/distributed/l2_adapters/raw_block.md.
+            self._segments: dict[int, _Segment] = {}
+            # Class -> home salt -> slots with a free sub-slot, most recent
+            # last; with FDP slot affinity also by the slot's placement id.
+            self._open_segments: dict[int, dict[str, dict[int, None]]] = {}
+            self._open_by_placement: dict[tuple[int, str, int], dict[int, None]] = {}
+            self._parked_slots: set[int] = set()
+            self._committed_slots: set[int] = set()
+            # Per metadata container: slots named by its last successful
+            # checkpoint and by every attempt at it since.
+            self._gate: list[set[int]] = [set() for _ in range(self._meta_copy_count)]
+            self._written_containers: set[int] = set()
+            self._bytes_by_salt: dict[str, int] = {}
+            # Encoded key -> checkpoint record, for reservations and entries.
+            self._reserved_records: dict[str, bytes] = {}
+            self._committed_records: dict[str, bytes] = {}
+            self._record_bytes_by_salt: dict[str, int] = {}
+            self._committed_record_bytes = 0
+            self._reserved_record_bytes = 0
+            self._meta_envelope_bytes = 0
+            # Record size the checkpoint budget refused, per cache salt that
+            # has committed records, and once for all other salts.
+            self._meta_pressure: dict[str, int] = {}
+            self._meta_pressure_other = 0
+            self._offset_digits = 0
+            self._checkpoint_lock = threading.Lock()
+            self._checkpoint_closed = False
+            self._force_checkpoint_evt = threading.Event()
+            # Parked slots that blocked a store; forced checkpoints run until none
+            # of them is parked.
+            self._blocking_slots: set[int] = set()
+
         self._io_engine = make_raw_block_io(
             self._build_io_engine_config(config),
         )
@@ -284,12 +367,23 @@ class RawBlockCore:
 
         try:
             self._ensure_capacity_and_layout()
-            if self.load_checkpoint_on_init:
+            if self.slot_size_classes_enabled:
+                self._open_size_classes()
+            elif self.load_checkpoint_on_init:
                 self._load_checkpoint_from_device()
             else:
                 logger.info("RawBlockCore: skipping on-device metadata checkpoint load")
 
-            if self.meta_enable_periodic:
+            # With size classes the thread also serves forced checkpoints, so
+            # it runs even when periodic checkpoints are off.
+            if self.slot_size_classes_enabled:
+                self._meta_thread = threading.Thread(
+                    target=self._size_class_checkpoint_loop,
+                    daemon=True,
+                    name="raw-block-core-checkpoint",
+                )
+                self._meta_thread.start()
+            elif self.meta_enable_periodic:
                 self._meta_thread = threading.Thread(
                     target=self._checkpoint_loop,
                     daemon=True,
@@ -623,11 +717,21 @@ class RawBlockCore:
 
         results = [False] * len(keys)
         stored_keys: list[str] = []
+        committed: list[tuple[int, int]] = []
 
         for i, (key, obj) in enumerate(zip(keys, objs, strict=False)):
             placement_id = per_key_placement_ids[i]
             if self._closed:
                 break
+            # Prepare outside the lock; the lock rechecks stored and in-flight
+            # keys.
+            prepared = (
+                self._prepare_store(key, obj)
+                if self.slot_size_classes_enabled
+                and key.encoded not in self._index
+                and key.encoded not in self._inflight
+                else None
+            )
 
             with self._lock:
                 if key.encoded in self._index:
@@ -635,9 +739,15 @@ class RawBlockCore:
                     continue
                 if key.encoded in self._inflight:
                     continue
+                if self.slot_size_classes_enabled and prepared is None:
+                    continue
 
                 try:
-                    offset = self._allocate_slot_locked(placement_id)
+                    offset = (
+                        self._reserve_locked(key.encoded, prepared, placement_id)
+                        if prepared is not None
+                        else self._allocate_slot_locked(placement_id)
+                    )
                 except RuntimeError:
                     logger.warning(
                         "RawBlockCore: no free slot available for key %s",
@@ -664,10 +774,14 @@ class RawBlockCore:
                     results[i] = False
                     continue
                 if inflight.canceled or not success:
-                    self._append_free_slot_locked(
-                        self._offset_to_slot(int(inflight.offset))
-                    )
-                    self._meta_dirty_total += 1
+                    if self.slot_size_classes_enabled:
+                        # An uncommitted store changes no checkpoint content.
+                        self._release_owner_locked(inflight.offset, key.encoded)
+                    else:
+                        self._append_free_slot_locked(
+                            self._offset_to_slot(int(inflight.offset))
+                        )
+                        self._meta_dirty_total += 1
                     results[i] = False
                     continue
 
@@ -676,6 +790,9 @@ class RawBlockCore:
                     size=inflight.meta.size,
                     meta=inflight.meta,
                 )
+                if self.slot_size_classes_enabled:
+                    self._commit_owner_locked(inflight.offset, key.encoded)
+                    committed.append((i, inflight.meta.size))
                 self._meta_dirty_total += 1
                 results[i] = True
                 stored_keys.append(key.encoded)
@@ -683,6 +800,7 @@ class RawBlockCore:
         return RawBlockPutManyResult(
             results=results,
             stored_keys=stored_keys,
+            committed=committed,
         )
 
     def exists_many(
@@ -907,9 +1025,14 @@ class RawBlockCore:
                     inflight.canceled = True
                 self._lock_refcnt.pop(encoded_key, None)
                 if removed_entry is not None:
-                    self._append_free_slot_locked(
-                        self._offset_to_slot(int(removed_entry.offset))
-                    )
+                    if self.slot_size_classes_enabled:
+                        self._release_owner_locked(
+                            removed_entry.offset, encoded_key, committed=True
+                        )
+                    else:
+                        self._append_free_slot_locked(
+                            self._offset_to_slot(int(removed_entry.offset))
+                        )
                     self._meta_dirty_total += 1
                 deleted.append(removed_entry is not None or inflight is not None)
         return deleted
@@ -920,7 +1043,9 @@ class RawBlockCore:
         Returns:
             ``(current_usage, projected_usage)``. Raw-block has no separate
             projected value, so both values are identical. ``(-1.0, -1.0)``
-            indicates that usable capacity is unknown.
+            indicates that usable capacity is unknown. With slot size classes
+            every entry and reservation still counts as a whole slot here; use
+            ``size_class_usage`` for their physical usage.
         """
         with self._lock:
             usable_capacity = (
@@ -932,8 +1057,80 @@ class RawBlockCore:
             usage = (used_slots * self.slot_bytes) / usable_capacity
             return (usage, usage)
 
+    def object_stride(self, payload_len: int) -> int:
+        """Return the device bytes one object of ``payload_len`` occupies.
+
+        Args:
+            payload_len: Logical payload length in bytes.
+
+        Returns:
+            The header plus the payload rounded up to ``block_align``: the
+            sub-slot stride with slot size classes, and the size raw-block
+            reports to listeners when they are enabled.
+        """
+        return self.header_bytes + round_up(payload_len, self.block_align)
+
+    def size_class_usage(
+        self, pressure_watermark: float
+    ) -> tuple[int, int, dict[str, int]]:
+        """Return physical capacity and usage with slot size classes enabled.
+
+        A slot holding committed entries is charged ``slot_bytes``, split
+        evenly among its entries' cache salts; the remainder goes to the
+        smallest salt among them, so the shares sum to the occupancy.
+        Reservations and parked slots are not charged. The committed
+        checkpoint index raises both values: the total to at least
+        ``capacity * index bytes / container payload capacity`` and each salt
+        to at least its own records' share. After the checkpoint budget refused
+        a record, the total, and the requesting salt when it has committed
+        records, are raised to at least ``pressure_watermark * capacity``
+        until a record of that size fits the committed index; each salt's
+        pressure expires on its own, and with that salt's last record.
+
+        Args:
+            pressure_watermark: Eviction watermark of the adapter (1.0 when it
+                has none).
+
+        Returns:
+            ``(capacity_bytes, total_bytes_used, bytes_by_cache_salt)`` from
+            one snapshot. When metadata pressure dominates, the per-salt values
+            can sum to more than the total.
+        """
+        with self._lock:
+            capacity = (
+                self._max_slots - len(self._quarantined_slots)
+            ) * self.slot_bytes
+            payload_cap = self._meta_payload_capacity()
+            used_slots = len(self._committed_slots) - len(
+                self._committed_slots & self._quarantined_slots
+            )
+            committed_index = self._meta_envelope_bytes + self._committed_record_bytes
+            total = max(
+                used_slots * self.slot_bytes, capacity * committed_index // payload_cap
+            )
+            by_salt = dict(self._bytes_by_salt)
+            for salt, record_bytes in self._record_bytes_by_salt.items():
+                by_salt[salt] = max(
+                    by_salt.get(salt, 0), capacity * record_bytes // payload_cap
+                )
+            floor = math.ceil(pressure_watermark * capacity)
+            for salt, record_len in list(self._meta_pressure.items()):
+                if committed_index + record_len <= payload_cap:
+                    del self._meta_pressure[salt]
+                    continue
+                total = max(total, floor)
+                by_salt[salt] = max(by_salt.get(salt, 0), floor)
+            if committed_index + self._meta_pressure_other > payload_cap:
+                total = max(total, floor)
+            else:
+                self._meta_pressure_other = 0
+            return capacity, total, by_salt
+
     def checkpoint_now(self) -> None:
-        """Synchronously write a metadata checkpoint."""
+        """Synchronously write a metadata checkpoint if metadata changed."""
+        if self.slot_size_classes_enabled:
+            self._size_class_checkpoint(force=True)
+            return
         self._checkpoint_once(force=True)
 
     def apply_loaded_state(self, data: dict[str, Any]) -> bool:
@@ -945,7 +1142,13 @@ class RawBlockCore:
         Returns:
             True when the payload shape and layout match this core and all
             valid entries were applied. Invalid per-entry records are skipped.
+
+        Raises:
+            RuntimeError: If slot size classes are enabled; their recovery
+                reads both checkpoint copies at startup.
         """
+        if self.slot_size_classes_enabled:
+            raise RuntimeError("apply_loaded_state does not support slot size classes")
         return self._apply_loaded_state(data)
 
     def raise_if_failed(self) -> None:
@@ -974,7 +1177,7 @@ class RawBlockCore:
             fixed_buffers_registered, fixed_buffer_registered_bytes = (
                 self._io_engine.fixed_buffer_status()
             )
-            return {
+            status = {
                 "is_healthy": not self._closed and worker_error is None,
                 "worker_error": worker_error,
                 "type": "RawBlockCore",
@@ -1014,6 +1217,9 @@ class RawBlockCore:
                     self._fdp_slot_affinity_fallback_count
                 ),
             }
+            if self.slot_size_classes_enabled:
+                status["parked_segment_count"] = len(self._parked_slots)
+            return status
 
     def close(self) -> None:
         """Stop checkpointing, write a final checkpoint, and close the device."""
@@ -1021,6 +1227,10 @@ class RawBlockCore:
             if self._closed:
                 return
             self._closed = True
+
+        if self.slot_size_classes_enabled:
+            self._close_size_classes()
+            return
 
         self._meta_stop_evt.set()
         if self._meta_thread is not None:
@@ -1344,6 +1554,7 @@ class RawBlockCore:
 
         results = [False] * len(keys)
         stored_keys: list[str] = []
+        committed: list[tuple[int, int]] = []
         first_occurrences: dict[str, int] = {}
         unique_plan: list[tuple[int, RawBlockKeySpec, MemoryObj, PlacementId]] = []
         duplicate_indices: list[tuple[int, int]] = []
@@ -1371,11 +1582,17 @@ class RawBlockCore:
             for local_i, (global_i, _key, _obj, _placement_id) in enumerate(chunk):
                 results[global_i] = chunk_result.results[local_i]
             stored_keys.extend(chunk_result.stored_keys)
+            committed.extend(
+                (chunk[local_i][0], payload_len)
+                for local_i, payload_len in chunk_result.committed
+            )
 
         for duplicate_i, first_i in duplicate_indices:
             results[duplicate_i] = results[first_i]
 
-        return RawBlockPutManyResult(results=results, stored_keys=stored_keys)
+        return RawBlockPutManyResult(
+            results=results, stored_keys=stored_keys, committed=committed
+        )
 
     def _put_many_batch_io_chunk(
         self,
@@ -1418,6 +1635,21 @@ class RawBlockCore:
         write_plan: list[tuple[int, RawBlockKeySpec, MemoryObj, int, PlacementId]] = []
         planned_keys: set[str] = set()
         batch_duplicates: list[tuple[int, str]] = []
+        committed: list[tuple[int, int]] = []
+        prepared_records: list[_PreparedRecord | None] | None = None
+        if self.slot_size_classes_enabled:
+            # Prepare outside the lock, skipping keys the reservation loop
+            # below will not store; it rechecks them under the lock.
+            prepared_records = []
+            seen: set[str] = set()
+            for key, obj in zip(keys, objs, strict=True):
+                skip = (
+                    key.encoded in seen
+                    or key.encoded in self._index
+                    or key.encoded in self._inflight
+                )
+                seen.add(key.encoded)
+                prepared_records.append(None if skip else self._prepare_store(key, obj))
 
         # Reserve slots for eligible first-occurrence keys under the lock.
         with self._lock:
@@ -1435,15 +1667,26 @@ class RawBlockCore:
                     continue
                 if encoded_key in self._inflight:
                     continue
-                payload_len = len(obj.byte_array)
-                if not self._payload_fits_slot(payload_len):
-                    logger.warning(
-                        "RawBlockCore: payload for key %s does not fit slot",
-                        encoded_key,
-                    )
-                    continue
+                prepared = None
+                if prepared_records is None:
+                    payload_len = len(obj.byte_array)
+                    if not self._payload_fits_slot(payload_len):
+                        logger.warning(
+                            "RawBlockCore: payload for key %s does not fit slot",
+                            encoded_key,
+                        )
+                        continue
+                else:
+                    prepared = prepared_records[i]
+                    if prepared is None:
+                        continue
+                    payload_len = prepared.payload_len
                 try:
-                    offset = self._allocate_slot_locked(placement_id)
+                    offset = (
+                        self._reserve_locked(encoded_key, prepared, placement_id)
+                        if prepared is not None
+                        else self._allocate_slot_locked(placement_id)
+                    )
                 except RuntimeError:
                     logger.warning(
                         "RawBlockCore: no free slot available for key %s",
@@ -1499,7 +1742,9 @@ class RawBlockCore:
                     )
                     with self._lock:
                         inflight = self._inflight.pop(key.encoded, None)
-                        if inflight is not None:
+                        if inflight is not None and self.slot_size_classes_enabled:
+                            self._release_owner_locked(inflight.offset, key.encoded)
+                        elif inflight is not None:
                             self._append_free_slot_locked(
                                 self._offset_to_slot(int(inflight.offset))
                             )
@@ -1545,23 +1790,31 @@ class RawBlockCore:
                 if inflight is None:
                     continue
                 if not write_succeeded or inflight.canceled:
-                    self._append_free_slot_locked(
-                        self._offset_to_slot(int(inflight.offset))
-                    )
-                    self._meta_dirty_total += 1
+                    if self.slot_size_classes_enabled:
+                        self._release_owner_locked(inflight.offset, key.encoded)
+                    else:
+                        self._append_free_slot_locked(
+                            self._offset_to_slot(int(inflight.offset))
+                        )
+                        self._meta_dirty_total += 1
                     continue
                 self._index[key.encoded] = _Entry(
                     offset=inflight.offset,
                     size=inflight.meta.size,
                     meta=inflight.meta,
                 )
+                if self.slot_size_classes_enabled:
+                    self._commit_owner_locked(inflight.offset, key.encoded)
+                    committed.append((i, inflight.meta.size))
                 self._meta_dirty_total += 1
                 results[i] = True
                 stored_keys.append(key.encoded)
             for i, encoded_key in batch_duplicates:
                 results[i] = encoded_key in self._index
 
-        return RawBlockPutManyResult(results=results, stored_keys=stored_keys)
+        return RawBlockPutManyResult(
+            results=results, stored_keys=stored_keys, committed=committed
+        )
 
     def _encode_header_into_buffer(
         self, buf: Any, slot_identity: int, payload_len: int
@@ -1647,6 +1900,8 @@ class RawBlockCore:
         self, key: str, observed: _Entry, error: str
     ) -> list[str]:
         """Retire the failed physical slot and invalidate its current owner."""
+        if self.slot_size_classes_enabled:
+            return self._quarantine_overlapping_locked(observed, error)
         slot = self._offset_to_slot(observed.offset)
         if slot in self._quarantined_slots:
             return []
@@ -1841,17 +2096,7 @@ class RawBlockCore:
         with self._lock:
             dirty_total = self._meta_dirty_total
             snapshot = {
-                "version": 1,
-                "device_path": self.device_path,
-                "capacity_bytes": self.capacity_bytes,
-                "block_align": self.block_align,
-                "header_bytes": self.header_bytes,
-                "slot_bytes": self.slot_bytes,
-                "meta_total_bytes": self.meta_total_bytes,
-                "meta_magic": self.meta_magic_text,
-                "meta_version": self.meta_version,
-                "data_base_offset": self._data_base_offset,
-                "next_slot": self._next_slot,
+                **self._checkpoint_envelope(self._next_slot),
                 "entries": {
                     encoded_key: _CheckpointEntry(
                         offset=entry.offset,
@@ -1877,6 +2122,22 @@ class RawBlockCore:
                 },
             }
         return snapshot, dirty_total
+
+    def _checkpoint_envelope(self, next_slot: int) -> dict[str, Any]:
+        """Return the checkpoint fields that precede ``entries``."""
+        return {
+            "version": 1,
+            "device_path": self.device_path,
+            "capacity_bytes": self.capacity_bytes,
+            "block_align": self.block_align,
+            "header_bytes": self.header_bytes,
+            "slot_bytes": self.slot_bytes,
+            "meta_total_bytes": self.meta_total_bytes,
+            "meta_magic": self.meta_magic_text,
+            "meta_version": self.meta_version,
+            "data_base_offset": self._data_base_offset,
+            "next_slot": next_slot,
+        }
 
     def _checkpoint_dtype_name(self, dtype: torch.dtype | None) -> str | None:
         """Return a durable checkpoint string for a torch dtype.
@@ -2075,41 +2336,13 @@ class RawBlockCore:
 
                     offset = int(entry.get("offset", 0))
                     size = int(entry.get("size", 0))
-                    shape_list = entry.get("shape")
-                    fmt_name = entry.get("fmt")
-                    cached_positions_list = entry.get("cached_positions")
-                    dtype_name = entry.get("dtype")
 
                     if self._offset_to_slot(offset) in self._quarantined_slots:
                         continue
                     if not self._is_valid_checkpoint_entry(offset, size):
                         continue
 
-                    shape = (
-                        torch.Size(list(shape_list)) if shape_list is not None else None
-                    )
-                    fmt = (
-                        MemoryFormat[fmt_name]
-                        if isinstance(fmt_name, str)
-                        and fmt_name in MemoryFormat.__members__
-                        else MemoryFormat.UNDEFINED
-                    )
-                    cached_positions = (
-                        torch.tensor(cached_positions_list, dtype=torch.long)
-                        if cached_positions_list is not None
-                        else None
-                    )
-                    dtype = self._recover_checkpoint_dtype(dtype_name)
-
-                    meta = DiskCacheMetadata(
-                        path=f"{self.device_path}@{offset}",
-                        size=size,
-                        shape=shape,
-                        dtype=dtype,
-                        cached_positions=cached_positions,
-                        fmt=fmt,
-                        pin_count=0,
-                    )
+                    meta = self._recover_checkpoint_meta(offset, size, entry)
                     self._index[encoded_key] = _Entry(
                         offset=offset, size=size, meta=meta
                     )
@@ -2132,6 +2365,31 @@ class RawBlockCore:
         if self.meta_verify_on_load:
             self._validate_loaded_entries()
         return True
+
+    def _recover_checkpoint_meta(
+        self, offset: int, size: int, entry: dict[str, Any]
+    ) -> DiskCacheMetadata:
+        """Rebuild the metadata of one checkpoint entry."""
+        shape_list = entry.get("shape")
+        fmt_name = entry.get("fmt")
+        cached_positions_list = entry.get("cached_positions")
+        return DiskCacheMetadata(
+            path=f"{self.device_path}@{offset}",
+            size=size,
+            shape=torch.Size(list(shape_list)) if shape_list is not None else None,
+            dtype=self._recover_checkpoint_dtype(entry.get("dtype")),
+            cached_positions=(
+                torch.tensor(cached_positions_list, dtype=torch.long)
+                if cached_positions_list is not None
+                else None
+            ),
+            fmt=(
+                MemoryFormat[fmt_name]
+                if isinstance(fmt_name, str) and fmt_name in MemoryFormat.__members__
+                else MemoryFormat.UNDEFINED
+            ),
+            pin_count=0,
+        )
 
     def _recover_checkpoint_dtype(
         self,
@@ -2381,3 +2639,819 @@ class RawBlockCore:
             self._meta_seq,
             self.device_path,
         )
+
+    def _prepare_store(
+        self, key: RawBlockKeySpec, obj: MemoryObj
+    ) -> _PreparedRecord | None:
+        """Check a payload's fit and prepare its record, outside the core lock.
+
+        Args:
+            key: Raw-block key spec of the object.
+            obj: Object to store.
+
+        Returns:
+            The prepared record, or None (logged) when the payload does not fit
+            a slot or its record cannot be built; the key then fails without
+            reserving anything.
+        """
+        payload_len = len(obj.byte_array)
+        if not 0 < payload_len or self.object_stride(payload_len) > self.slot_bytes:
+            logger.warning(
+                "RawBlockCore: payload for key %s does not fit slot", key.encoded
+            )
+            return None
+        try:
+            return self._prepare_record(key.encoded, payload_len, obj.metadata)
+        except (ValueError, TypeError, msgspec.EncodeError):
+            logger.exception(
+                "RawBlockCore: cannot build the checkpoint record of key %s",
+                key.encoded,
+            )
+            return None
+
+    def _prepare_record(
+        self,
+        encoded_key: str,
+        payload_len: int,
+        metadata: MemoryObjMetadata | DiskCacheMetadata,
+    ) -> _PreparedRecord:
+        """Encode an entry's checkpoint record, all but its offset.
+
+        Raises:
+            ValueError: If the key is not an encoded ObjectKey.
+            msgspec.EncodeError: If the metadata cannot be encoded.
+        """
+        entry = msgspec.json.encode(
+            _CheckpointEntry(
+                offset=0,
+                size=payload_len,
+                shape=metadata.shape,
+                dtype=self._checkpoint_dtype_name(metadata.dtype),
+                fmt=(
+                    metadata.fmt.name
+                    if metadata.fmt is not None and hasattr(metadata.fmt, "name")
+                    else str(metadata.fmt)
+                    if metadata.fmt is not None
+                    else None
+                ),
+                cached_positions=(
+                    metadata.cached_positions.tolist()
+                    if metadata.cached_positions is not None
+                    and hasattr(metadata.cached_positions, "tolist")
+                    else None
+                ),
+            )
+        )
+        # ``offset`` is the struct's first field, so the record splits there.
+        offset_prefix = b'{"offset":0'
+        assert entry.startswith(offset_prefix)
+        return _PreparedRecord(
+            salt=decode_object_key(encoded_key).cache_salt,
+            payload_len=payload_len,
+            head=b"," + msgspec.json.encode(encoded_key) + b':{"offset":',
+            tail=entry[len(offset_prefix) :],
+        )
+
+    def _reserve_locked(
+        self, encoded_key: str, prepared: _PreparedRecord, placement_id: PlacementId
+    ) -> int:
+        """Reserve a sub-slot and charge its record to the checkpoint budget.
+
+        The object takes a free sub-slot of its class in a segment of its own
+        cache salt, else a whole free slot, else a sub-slot in another salt's
+        segment. Nothing stays reserved when this raises.
+
+        Args:
+            encoded_key: Encoded raw-block key of the object.
+            prepared: The object's prepared record.
+            placement_id: FDP placement identifier of the write, or None.
+
+        Returns:
+            Byte offset of the object's header on the device.
+
+        Raises:
+            RuntimeError: If the record could make the index exceed one
+                metadata container (checked first, so a refusal touches no
+                allocator state), or no sub-slot is free.
+        """
+        salt = prepared.salt
+        # Every data offset has at most as many digits as the capacity.
+        record_bound = len(prepared.head) + len(prepared.tail) + self._offset_digits
+        payload_cap = self._meta_payload_capacity()
+        if self._index_bytes_locked() + record_bound > payload_cap:
+            # Eviction cannot make room for a record larger than an empty index.
+            if self._meta_envelope_bytes + record_bound <= payload_cap:
+                if salt in self._record_bytes_by_salt:
+                    self._meta_pressure[salt] = max(
+                        self._meta_pressure.get(salt, 0), record_bound
+                    )
+                else:
+                    self._meta_pressure_other = max(
+                        self._meta_pressure_other, record_bound
+                    )
+            raise RuntimeError("checkpoint index is full")
+        cls = self._size_class(prepared.payload_len)
+        slot = self._pick_open_segment_locked(cls, salt, placement_id)
+        if slot is None:
+            try:
+                slot = self._offset_to_slot(self._allocate_slot_locked(placement_id))
+            except RuntimeError:
+                slot = self._pick_open_segment_locked(cls, None, placement_id)
+                if slot is None:
+                    blocking = {
+                        s for s in self._parked_slots if not self._segments[s].pinned
+                    }
+                    if blocking:
+                        # Fail at once, as on a full device; the checkpoint
+                        # thread writes the checkpoints that release them.
+                        self._blocking_slots |= blocking
+                        self._force_checkpoint_evt.set()
+                    raise
+            else:
+                assert self._slot_eligible(slot)
+                sub_slots = self.slot_bytes // cls if cls else 1
+                self._segments[slot] = _Segment(
+                    cls=cls, home_salt=salt, free=list(range(sub_slots - 1, -1, -1))
+                )
+        seg = self._segments[slot]
+        sub = seg.free.pop()
+        seg.owners[sub] = (encoded_key, salt)
+        seg.emptied = False
+        self._parked_slots.discard(slot)
+        self._set_slot_placement_id_locked(slot, placement_id)
+        self._set_open_locked(slot, seg)
+        offset = self._slot_to_offset(slot) + sub * seg.cls
+        record = prepared.head + str(offset).encode() + prepared.tail
+        self._reserved_records[encoded_key] = record
+        self._reserved_record_bytes += len(record)
+        return offset
+
+    def _size_class(self, payload_len: int) -> int:
+        """Return a payload's class: its stride, or the whole-slot class (k=1)."""
+        stride = self.object_stride(payload_len)
+        return stride if self.slot_bytes // stride > 1 else _WHOLE_SLOT_CLASS
+
+    def _slot_eligible(self, slot: int) -> bool:
+        """Return whether no checkpoint copy can name ``slot``, so it may change class.
+
+        Every path that hands a slot back to the slot allocator checks this.
+        """
+        return all(slot not in gate for gate in self._gate)
+
+    def _pick_open_segment_locked(
+        self, cls: int, home_salt: str | None, placement_id: PlacementId
+    ) -> int | None:
+        """Return a segment slot of class ``cls`` with a free sub-slot.
+
+        Args:
+            cls: Size class of the object.
+            home_salt: Only segments of this home salt (preferring, with FDP
+                slot affinity, one last written with ``placement_id``), or any
+                salt's most recent segment when None.
+            placement_id: FDP placement identifier of the write, or None.
+
+        Returns:
+            The slot, or None when no such segment exists.
+        """
+        pools = self._open_segments.get(cls)
+        if not pools:
+            return None
+        pool = pools.get(home_salt) if home_salt is not None else None
+        if home_salt is None:
+            pool = next(iter(pools.values()))
+        elif not pool:
+            return None
+        if self.fdp_slot_affinity_enabled and placement_id is not None:
+            matching = (
+                self._open_by_placement.get((cls, home_salt, placement_id))
+                if home_salt is not None
+                else None
+            )
+            if matching:
+                self._fdp_slot_affinity_hit_count += 1
+                return next(reversed(matching))
+            self._fdp_slot_affinity_fallback_count += 1
+        assert pool is not None
+        return next(reversed(pool))
+
+    def _set_open_locked(self, slot: int, seg: _Segment) -> None:
+        """List ``slot`` as its pools' most recent open segment, or unlist it."""
+        is_open = bool(seg.free) and not seg.retired and slot in self._segments
+        pools = self._open_segments.setdefault(seg.cls, {})
+        pool = pools.setdefault(seg.home_salt, {})
+        pool.pop(slot, None)
+        if is_open:
+            pool[slot] = None
+        elif not pool:
+            del pools[seg.home_salt]
+            if not pools:
+                del self._open_segments[seg.cls]
+        if not self.fdp_slot_affinity_enabled:
+            return
+        if seg.placement_key is not None:
+            by_placement = self._open_by_placement[seg.placement_key]
+            by_placement.pop(slot, None)
+            if not by_placement:
+                del self._open_by_placement[seg.placement_key]
+        placement_id = self._slot_placement_ids.get(slot)
+        seg.placement_key = (
+            (seg.cls, seg.home_salt, placement_id)
+            if is_open and placement_id is not None
+            else None
+        )
+        if seg.placement_key is not None:
+            self._open_by_placement.setdefault(seg.placement_key, {})[slot] = None
+
+    def _index_bytes_locked(self) -> int:
+        """Return the checkpoint size of the index, reservations included."""
+        return (
+            self._meta_envelope_bytes
+            + self._reserved_record_bytes
+            + self._committed_record_bytes
+        )
+
+    def _commit_owner_locked(self, offset: int, encoded_key: str) -> None:
+        """Count a committed reservation in usage and in the checkpoint index."""
+        slot, seg, sub = self._locate_owner_locked(offset)
+        _, salt = seg.owners[sub]
+        record = self._reserved_records.pop(encoded_key)
+        self._committed_records[encoded_key] = record
+        self._reserved_record_bytes -= len(record)
+        self._committed_record_bytes += len(record)
+        self._record_bytes_by_salt[salt] = self._record_bytes_by_salt.get(
+            salt, 0
+        ) + len(record)
+        self._add_shares_locked(seg, -1)
+        seg.committed[salt] = seg.committed.get(salt, 0) + 1
+        self._add_shares_locked(seg, 1)
+        self._committed_slots.add(slot)
+
+    def _release_owner_locked(
+        self, offset: int, encoded_key: str, *, committed: bool = False
+    ) -> None:
+        """Return the sub-slot of a reservation or entry to its segment.
+
+        Args:
+            offset: Device offset of the object.
+            encoded_key: Encoded raw-block key of the object.
+            committed: Whether the owner is a committed entry.
+        """
+        slot, seg, sub = self._locate_owner_locked(offset)
+        _, salt = seg.owners.pop(sub)
+        if committed:
+            record = self._committed_records.pop(encoded_key)
+            self._committed_record_bytes -= len(record)
+            remaining = self._record_bytes_by_salt[salt] - len(record)
+            if remaining:
+                self._record_bytes_by_salt[salt] = remaining
+            else:
+                del self._record_bytes_by_salt[salt]
+                self._meta_pressure.pop(salt, None)
+            self._add_shares_locked(seg, -1)
+            seg.committed[salt] -= 1
+            if not seg.committed[salt]:
+                del seg.committed[salt]
+            self._add_shares_locked(seg, 1)
+            if not seg.committed:
+                self._committed_slots.discard(slot)
+        else:
+            self._reserved_record_bytes -= len(self._reserved_records.pop(encoded_key))
+        if seg.retired:
+            if not seg.owners:
+                self._drop_segment_locked(slot)
+            return
+        seg.free.append(sub)
+        self._set_open_locked(slot, seg)
+        if seg.owners:
+            return
+        if seg.pinned or not self._slot_eligible(slot):
+            seg.emptied = not seg.pinned
+            self._parked_slots.add(slot)
+            return
+        self._drop_segment_locked(slot)
+        self._append_free_slot_locked(slot)
+
+    def _locate_owner_locked(self, offset: int) -> tuple[int, _Segment, int]:
+        """Return ``(slot, segment, sub-slot index)`` of an object offset."""
+        slot = self._offset_to_slot(offset)
+        seg = self._segments[slot]
+        sub = (offset - self._slot_to_offset(slot)) // seg.cls if seg.cls > 0 else 0
+        return slot, seg, sub
+
+    def _add_shares_locked(self, seg: _Segment, sign: int) -> None:
+        """Add (``sign=1``) or remove (``sign=-1``) a segment's usage charge."""
+        owners = sum(seg.committed.values())
+        if not owners or seg.retired:
+            return
+        share = self.slot_bytes // owners
+        remainder_salt = min(seg.committed)
+        for salt, count in seg.committed.items():
+            charge = count * share
+            if salt == remainder_salt:
+                charge += self.slot_bytes - owners * share
+            value = self._bytes_by_salt.get(salt, 0) + sign * charge
+            if value:
+                self._bytes_by_salt[salt] = value
+            else:
+                del self._bytes_by_salt[salt]
+
+    def _drop_segment_locked(self, slot: int) -> None:
+        """Forget the segment of ``slot``; the caller decides where the slot goes."""
+        seg = self._segments.pop(slot)
+        self._set_open_locked(slot, seg)
+        self._parked_slots.discard(slot)
+
+    def _release_parked_locked(self) -> None:
+        """Return parked slots that no checkpoint copy names to the allocator."""
+        released = [
+            slot
+            for slot in self._parked_slots
+            if not self._segments[slot].pinned and self._slot_eligible(slot)
+        ]
+        for slot in released:
+            self._drop_segment_locked(slot)
+            self._append_free_slot_locked(slot)
+
+    def _quarantine_overlapping_locked(self, observed: _Entry, error: str) -> list[str]:
+        """Retire a failed slot, dropping only owners that overlap the failed read.
+
+        Args:
+            observed: Entry whose payload read hit a media error.
+            error: Error text from the I/O engine.
+
+        Returns:
+            Encoded keys removed from the index.
+        """
+        slot = self._offset_to_slot(observed.offset)
+        read_start = observed.offset + self.header_bytes
+        read_end = read_start + round_up(observed.size, self.block_align)
+        self._last_payload_uecc = error
+        seg = self._segments.get(slot)
+        if slot not in self._quarantined_slots:
+            self._quarantined_slots.add(slot)
+            self._free_slots.pop(slot, None)
+            self._remove_slot_from_affinity_pool_locked(slot)
+            if seg is not None:
+                self._add_shares_locked(seg, -1)
+                seg.retired = True
+                if seg.owners:
+                    self._set_open_locked(slot, seg)
+                else:
+                    self._drop_segment_locked(slot)
+                    seg = None
+            logger.error(
+                "RawBlockCore quarantined slot %d on %s: %s",
+                slot,
+                self.device_path,
+                error,
+            )
+        if seg is None:
+            return []
+        removed: list[str] = []
+        base = self._slot_to_offset(slot)
+        for sub, (key, _) in list(seg.owners.items()):
+            offset = base + sub * seg.cls
+            entry = self._index.get(key)
+            if entry is not None and entry.offset == offset:
+                if self._overlaps(offset, entry.size, read_start, read_end):
+                    removed.append(key)
+            elif self._overlaps(
+                offset, self._inflight[key].meta.size, read_start, read_end
+            ):
+                self._inflight[key].canceled = True
+        for key in removed:
+            entry = self._index.pop(key)
+            self._release_owner_locked(entry.offset, key, committed=True)
+        self._meta_dirty_total += len(removed)
+        return removed
+
+    def _overlaps(self, offset: int, size: int, start: int, end: int) -> bool:
+        """Return whether an object's sub-slot overlaps ``[start, end)``."""
+        return offset < end and start < offset + self.object_stride(size)
+
+    def _size_class_checkpoint(self, force: bool, *, write_clean: bool = False) -> bool:
+        """Write a checkpoint unless ``close()`` already closed checkpointing.
+
+        Args:
+            force: Skip the idle and overdue checks.
+            write_clean: Write even when nothing is dirty (forced checkpoints).
+
+        Returns:
+            True when a checkpoint was written.
+        """
+        with self._checkpoint_lock:
+            if self._checkpoint_closed:
+                return False
+            return self._size_class_checkpoint_locked(force, write_clean=write_clean)
+
+    def _size_class_checkpoint_locked(
+        self, force: bool, *, write_clean: bool = False
+    ) -> bool:
+        """Write a checkpoint and move the gate, with ``_checkpoint_lock`` held.
+
+        Metadata also counts as dirty while a segment emptied in this run is
+        parked, so checkpoints keep running until the gate releases it. Once
+        this run has written every container, slots named only by unloaded
+        copies (load off) are no longer pinned.
+        """
+        now = time.monotonic()
+        with self._lock:
+            dirty = self._meta_dirty_total > self._meta_persisted or any(
+                self._segments[slot].emptied for slot in self._parked_slots
+            )
+            idle_ok = self._inflight_io_count == 0 and (now - self._last_io_ts) >= (
+                self.meta_idle_quiet_ms / 1000.0
+            )
+            overdue = False
+            if not dirty:
+                self._meta_dirty_since = None
+            else:
+                dirty_since = self._meta_dirty_since
+                if dirty_since is None:
+                    dirty_since = now
+                    self._meta_dirty_since = now
+                overdue = now - dirty_since >= max(1, self.meta_checkpoint_interval_sec)
+
+        if not dirty and not write_clean:
+            return False
+        if not force and not idle_ok and not overdue:
+            return False
+
+        snapshot_ts = time.monotonic()
+        with self._lock:
+            dirty_total = self._meta_dirty_total
+            records = list(self._committed_records.values())
+            next_slot = self._next_slot
+            slots = set(self._committed_slots)
+            target = self._meta_seq % self._meta_copy_count
+            # Gate the snapshot's slots before writing: a write reported failed
+            # may still land and be selected at the next start.
+            self._gate[target] |= slots
+        payload = msgspec.json.encode(
+            {
+                **self._checkpoint_envelope(next_slot),
+                "entries": msgspec.Raw(b"{" + b"".join(records)[1:] + b"}"),
+            }
+        )
+        written = self._write_checkpoint(payload, dirty_total)
+        if written:
+            with self._lock:
+                self._meta_dirty_since = snapshot_ts
+                self._gate[target] = slots
+                if target not in self._written_containers:
+                    self._written_containers.add(target)
+                    if len(self._written_containers) == self._meta_copy_count:
+                        self._unpin_locked()
+                self._release_parked_locked()
+        return written
+
+    def _unpin_locked(self) -> None:
+        """Stop keeping slots for copies this run has now overwritten."""
+        for slot, seg in self._segments.items():
+            if seg.pinned:
+                seg.pinned = False
+                seg.emptied = slot in self._parked_slots
+
+    def _size_class_checkpoint_loop(self) -> None:
+        """Run periodic checkpoints and the forced ones blocked stores request.
+
+        Forced checkpoints run at most once per second while a slot that
+        blocked a store is still parked; after a failed write they retry once
+        per interval, also with periodic checkpoints off.
+        """
+        interval = max(1, self.meta_checkpoint_interval_sec)
+        next_forced = 0.0
+        next_periodic = time.monotonic() + interval
+        while not self._meta_stop_evt.is_set():
+            with self._lock:
+                self._blocking_slots &= self._parked_slots
+                forced = bool(self._blocking_slots)
+            deadline = min(next_periodic, next_forced) if forced else next_periodic
+            self._force_checkpoint_evt.wait(max(0.0, deadline - time.monotonic()))
+            if self._meta_stop_evt.is_set():
+                return
+            self._force_checkpoint_evt.clear()
+            now = time.monotonic()
+            if forced and now >= next_forced:
+                try:
+                    written = self._size_class_checkpoint(force=True, write_clean=True)
+                except Exception:
+                    logger.exception("Raw-block forced metadata checkpoint failed")
+                    written = False
+                next_forced = time.monotonic() + (1.0 if written else interval)
+            elif now >= next_periodic:
+                next_periodic = now + interval
+                if self.meta_enable_periodic:
+                    try:
+                        self._size_class_checkpoint(force=False)
+                    except Exception:
+                        logger.exception(
+                            "Periodic raw-block metadata checkpoint failed"
+                        )
+
+    def _close_size_classes(self) -> None:
+        """Write the final checkpoint and close the device under the checkpoint lock.
+
+        Any checkpoint writer that takes the lock afterwards sees checkpointing
+        closed, so no write is admitted after shutdown starts or outlives the
+        device.
+        """
+        self._meta_stop_evt.set()
+        self._force_checkpoint_evt.set()
+        with self._checkpoint_lock:
+            self._checkpoint_closed = True
+            try:
+                self._size_class_checkpoint_locked(force=True)
+            except Exception:
+                logger.exception("RawBlockCore final checkpoint failed")
+            assert self._io_engine is not None
+            self._io_engine.close()
+        if self._meta_thread is not None:
+            self._meta_thread.join(timeout=5)
+            self._meta_thread = None
+
+    def _open_size_classes(self) -> None:
+        """Rebuild size-class state from both metadata copies at startup.
+
+        Every slot a valid copy names stays gated by that copy; such a slot
+        with no surviving entry becomes a parked segment of its recorded
+        class. Only the newest copy is loaded, and only when
+        ``load_checkpoint_on_init`` is set; otherwise the named slots keep
+        their class until this run has rewritten both copies, so the cache a
+        normal restart would recover is not overwritten by another class.
+
+        Raises:
+            RuntimeError: If a metadata copy stays unreadable or holds a
+                checkpoint written with another metadata magic or version.
+        """
+        self._offset_digits = len(str(self.capacity_bytes))
+        self._meta_envelope_bytes = len(
+            msgspec.json.encode(
+                {
+                    **self._checkpoint_envelope(self._max_slots),
+                    "entries": msgspec.Raw(b"{}"),
+                }
+            )
+        )
+        copies: list[tuple[int, int, dict[str, Any]]] = []
+        for idx, container_offset in enumerate(self._meta_container_offsets()):
+            copy = self._read_meta_copy(container_offset)
+            if copy is not None and self._copy_matches_layout(copy[1]):
+                copies.append((idx, *copy))
+        if not copies:
+            logger.info("RawBlockCore: no valid on-device metadata checkpoint found")
+            return
+
+        newest = max(copies, key=lambda copy: copy[1])
+        self._meta_seq = newest[1]
+        self._next_slot = max(int(data["next_slot"]) for _, _, data in copies)
+        loaded_seq = None
+        if self.load_checkpoint_on_init:
+            if newest[2].get("device_path") in (None, "", self.device_path):
+                loaded_seq = newest[1]
+            else:
+                logger.warning(
+                    "Device metadata device_path mismatch; ignoring metadata"
+                )
+        else:
+            logger.info("RawBlockCore: skipping on-device metadata checkpoint load")
+
+        named: dict[int, list[tuple[int, str, int, int, dict[str, Any], str]]] = {}
+        for idx, seq, data in copies:
+            per_slot = self._checked_copy_entries(data)
+            self._gate[idx] = set(per_slot)
+            for slot, records in per_slot.items():
+                named.setdefault(slot, []).extend((seq, *rec) for rec in records)
+        assert all(slot < self._next_slot for slot in named)
+
+        classes = {
+            slot: self._recovered_class(slot, recs) for slot, recs in named.items()
+        }
+        entries: dict[str, tuple[_Entry, str]] = {
+            key: (
+                _Entry(
+                    offset=offset,
+                    size=size,
+                    meta=self._recover_checkpoint_meta(offset, size, entry),
+                ),
+                salt,
+            )
+            for slot, recs in named.items()
+            if classes[slot] != _HELD_CLASS
+            for seq, key, offset, size, entry, salt in recs
+            if seq == loaded_seq
+        }
+        if self.meta_verify_on_load and entries:
+            headers = self._read_slot_headers([e.offset for e, _ in entries.values()])
+            stale = [
+                key
+                for (key, (entry, _)), header in zip(
+                    entries.items(), headers, strict=True
+                )
+                if self._is_stale_header(key, entry, header)
+            ]
+            for key in stale:
+                del entries[key]
+            if stale:
+                self._meta_dirty_total += 1
+                logger.warning(
+                    "RawBlockCore dropped %d stale metadata entries after "
+                    "slot-header validation",
+                    len(stale),
+                )
+
+        with self._lock:
+            survivors: dict[int, dict[int, tuple[str, str]]] = {}
+            for key, (entry, salt) in entries.items():
+                slot, rel = divmod(
+                    entry.offset - self._data_base_offset, self.slot_bytes
+                )
+                cls = classes[slot]
+                survivors.setdefault(slot, {})[rel // cls if cls else 0] = (key, salt)
+            for slot, recs in named.items():
+                cls = classes[slot]
+                sub_slots = (
+                    0 if cls == _HELD_CLASS else self.slot_bytes // cls if cls else 1
+                )
+                owners = survivors.get(slot, {})
+                self._segments[slot] = _Segment(
+                    cls=cls,
+                    home_salt=recs[0][-1],
+                    free=[
+                        sub for sub in range(sub_slots - 1, -1, -1) if sub not in owners
+                    ],
+                    owners=dict(owners),
+                    pinned=not self.load_checkpoint_on_init,
+                )
+            for key, (entry, salt) in entries.items():
+                self._index[key] = entry
+                record = self._prepare_record(key, entry.size, entry.meta)
+                self._reserved_records[key] = (
+                    record.head + str(entry.offset).encode() + record.tail
+                )
+                self._reserved_record_bytes += len(self._reserved_records[key])
+                self._commit_owner_locked(entry.offset, key)
+            for slot, seg in self._segments.items():
+                self._set_open_locked(slot, seg)
+                if not seg.owners:
+                    self._parked_slots.add(slot)
+            self._free_slots = {
+                slot: None
+                for slot in range(self._next_slot)
+                if slot not in self._segments
+            }
+        logger.info(
+            "RawBlockCore opened %d checkpoint copies with slot size classes "
+            "(entries=%d parked=%d next_slot=%d seq=%d device=%s)",
+            len(copies),
+            len(self._index),
+            len(self._parked_slots),
+            self._next_slot,
+            self._meta_seq,
+            self.device_path,
+        )
+
+    def _read_meta_copy(self, container_offset: int) -> Optional[tuple[int, Any]]:
+        """Read one metadata copy, telling an absent copy from an unreadable one.
+
+        Args:
+            container_offset: Byte offset of the metadata container.
+
+        Returns:
+            ``(seq, decoded payload)`` for a valid copy, or None when the bytes
+            were read and the header, CRC or JSON does not match (absent).
+
+        Raises:
+            RuntimeError: If the copy stays unreadable, or holds a valid
+                checkpoint written with another metadata magic or version (it
+                could be selected again after a config change back).
+        """
+        header = self._read_meta_bytes(container_offset, self.block_align)
+        magic, version, seq, payload_len, crc = _META_HEADER_STRUCT.unpack(
+            header[: _META_HEADER_STRUCT.size]
+        )
+        if not 0 < payload_len <= self._meta_payload_capacity():
+            return None
+        payload = self._read_meta_bytes(
+            container_offset + self.block_align, payload_len
+        )
+        if zlib.crc32(payload) & 0xFFFFFFFF != crc:
+            return None
+        if magic != self.meta_magic or version != self.meta_version:
+            raise RuntimeError(
+                f"RawBlockCore: metadata copy at offset {container_offset} on "
+                f"{self.device_path} was written with meta_magic={magic!r} "
+                f"meta_version={version}; slot size classes cannot start "
+                "without knowing which slots it names. Restore that config or "
+                "clear the metadata region (the cache is lost)."
+            )
+        try:
+            return int(seq), json.loads(payload)
+        except ValueError:
+            return None
+
+    def _read_meta_bytes(self, offset: int, length: int) -> bytes:
+        """Read metadata bytes, retrying I/O errors.
+
+        Raises:
+            RuntimeError: If every attempt fails; names the remedy.
+        """
+        total_len = round_up(length, self.block_align)
+        assert self._io_engine is not None
+        for _ in range(_META_READ_ATTEMPTS):
+            with self._io_engine.lease_buffer(total_len) as buf:
+                try:
+                    if all(self._read_buffers([offset], [buf], [length], [total_len])):
+                        return bytes(buf[:length])
+                except (OSError, RuntimeError):
+                    logger.exception("RawBlockCore metadata read at %d failed", offset)
+        raise RuntimeError(
+            f"RawBlockCore: metadata at offset {offset} on {self.device_path} is "
+            f"unreadable after {_META_READ_ATTEMPTS} attempts; slot size classes "
+            "cannot start without it. Fix the device, or clear the metadata "
+            f"region (the first {self.meta_total_bytes} bytes; the cache is lost)."
+        )
+
+    def _copy_matches_layout(self, data: Any) -> bool:
+        """Return whether a checkpoint copy has this core's layout.
+
+        Unlike dev's load, a ``device_path`` alias still matches: the copy can
+        be selected by a later start, so its slots must stay gated.
+        """
+        if not isinstance(data, dict) or data.get("version") != 1:
+            return False
+        expected = self._checkpoint_envelope(0)
+        for name in (
+            "block_align",
+            "header_bytes",
+            "slot_bytes",
+            "meta_total_bytes",
+            "meta_magic",
+            "meta_version",
+        ):
+            if data.get(name, expected[name]) != expected[name]:
+                logger.warning("Device metadata %s mismatch; ignoring metadata", name)
+                return False
+        next_slot = data.get("next_slot")
+        return isinstance(next_slot, int) and 0 <= next_slot <= self._max_slots
+
+    def _checked_copy_entries(
+        self, data: dict[str, Any]
+    ) -> dict[int, list[tuple[str, int, int, dict[str, Any], str]]]:
+        """Return a copy's entries that pass the fixed checks, by slot.
+
+        An entry needs a positive size whose stride fits a slot, a decodable
+        key, a slot below the copy's ``next_slot`` and an offset at one of its
+        class's sub-slots. A slot whose entries mix classes or share an offset
+        loses all of them: only a corrupt checkpoint produces that, and every
+        later load drops them again, so the slot needs no gate.
+
+        Returns:
+            Slot -> ``(key, offset, size, raw entry, cache salt)`` records.
+        """
+        entries = data.get("entries")
+        if not isinstance(entries, dict):
+            return {}
+        per_slot: dict[int, list[tuple[str, int, int, dict[str, Any], str]]] = {}
+        for key, entry in entries.items():
+            if not isinstance(entry, dict):
+                continue
+            offset = int(entry.get("offset", 0))
+            size = int(entry.get("size", 0))
+            stride = self.object_stride(size)
+            if size <= 0 or stride > self.slot_bytes:
+                continue
+            slot, rel = divmod(offset - self._data_base_offset, self.slot_bytes)
+            if not 0 <= slot < data["next_slot"] or rel % stride:
+                continue
+            if rel // stride >= self.slot_bytes // stride:
+                continue
+            try:
+                salt = decode_object_key(key).cache_salt
+            except ValueError:
+                continue
+            per_slot.setdefault(slot, []).append((key, offset, size, entry, salt))
+        return {
+            slot: records
+            for slot, records in per_slot.items()
+            if len({self._size_class(rec[2]) for rec in records}) == 1
+            and len({rec[1] for rec in records}) == len(records)
+        }
+
+    def _recovered_class(
+        self, slot: int, records: list[tuple[int, str, int, int, dict[str, Any], str]]
+    ) -> int:
+        """Return the class of a slot named by one or both checkpoint copies.
+
+        Copies that disagree only at the slot base (dev's same-offset reuse,
+        e.g. a device written by dev) leave the slot whole-slot only: taking
+        either copy's sub-slot layout could overwrite the other copy's object.
+        A disagreement inside the slot only comes from a corrupt copy; the slot
+        is then held until neither copy names it.
+        """
+        classes = {self._size_class(rec[3]) for rec in records}
+        if len(classes) == 1:
+            return classes.pop()
+        if all(rec[2] == self._slot_to_offset(slot) for rec in records):
+            return _WHOLE_SLOT_CLASS
+        return _HELD_CLASS
