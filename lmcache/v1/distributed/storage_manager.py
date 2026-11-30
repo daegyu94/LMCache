@@ -5,7 +5,7 @@ Distributed multi-tier storage manager for MP mode
 
 # Standard
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from typing import Any, Iterator, Optional, cast
 import threading
@@ -43,7 +43,11 @@ from lmcache.v1.distributed.internal_api import (
 )
 from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, create_l1_managers
 from lmcache.v1.distributed.l2_adapters import create_l2_adapter
-from lmcache.v1.distributed.l2_adapters.base import AdapterUsage, L2AdapterInterface
+from lmcache.v1.distributed.l2_adapters.base import (
+    AdapterUsage,
+    L2AdapterInterface,
+    ObjectLayout,
+)
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
     get_type_name_for_config,
@@ -177,6 +181,12 @@ class StorageManager:
             # L2 adapters:
             self._next_adapter_id = 0
             self._registered_l2_listeners: list[L2AdapterListener] = []
+            # Layouts of active KV cache registrations, for adapters added
+            # at runtime that check them.
+            self._object_layout_source: Callable[[], list[ObjectLayout]] | None = None
+            # Active adapters that check object layouts, updated when one
+            # joins or leaves so registrations need no adapter snapshot.
+            self._layout_checkers: tuple[L2AdapterInterface, ...] = ()
             self._l2_adapters: dict[int, L2AdapterInterface] = {}
             self._adapter_descriptors: dict[int, L2AdapterDescriptor] = {}
             # Adapters detached from the controllers whose close() failed:
@@ -197,6 +207,8 @@ class StorageManager:
                 cleanup.callback(adapter.close)
                 self._l2_adapters[adapter_id] = adapter
                 self._adapter_descriptors[adapter_id] = descriptor
+                if adapter.checks_object_layouts:
+                    self._layout_checkers += (adapter,)
 
             # Per-cache_salt quota registry. Shared across the L2 eviction
             # controller (reads quotas each cycle) and the HTTP quota
@@ -1192,8 +1204,35 @@ class StorageManager:
                     )
                 )
             logger.info("Added L2 adapter %d (%s)", adapter_id, descriptor.type_name)
+            if adapter.checks_object_layouts:
+                self._layout_checkers += (adapter,)
+                if self._object_layout_source is not None:
+                    self._check_layouts((adapter,), self._object_layout_source)
             self._publish_capacity_changed()
             return adapter_id
+
+    def set_object_layout_source(
+        self, source: Callable[[], list[ObjectLayout]]
+    ) -> None:
+        """Set where runtime-added adapters get the registered object layouts.
+
+        Args:
+            source: Returns the layouts of every active KV cache registration.
+        """
+        self._object_layout_source = source
+
+    def check_object_layouts(self, layouts: Callable[[], list[ObjectLayout]]) -> None:
+        """Pass a registration's object layouts to the adapters that check them.
+
+        Advisory: an adapter's failure is logged and never reaches the caller.
+
+        Args:
+            layouts: Builds the object layouts of one successful KV cache
+                registration; called only when some active adapter checks
+                layouts.
+        """
+        if self._layout_checkers:
+            self._check_layouts(self._layout_checkers, layouts)
 
     def delete_l2_adapter(self, adapter_id: int, timeout: float = 30.0) -> None:
         """Blocking function to drain the L2 adapter gracefully at runtime.
@@ -1251,6 +1290,10 @@ class StorageManager:
                 # the registry until its close succeeds.
                 with self._adapters_lock:
                     self._closing_adapters.add(adapter_id)
+                if adapter in self._layout_checkers:
+                    self._layout_checkers = tuple(
+                        a for a in self._layout_checkers if a is not adapter
+                    )
                 self._publish_capacity_changed()
 
             adapter.close()
@@ -1570,6 +1613,27 @@ class StorageManager:
             ) from exc
         # Only DevDaxL1Manager reports CXL tags.
         return cast(DevDaxL1Manager, manager)
+
+    def _check_layouts(
+        self,
+        adapters: tuple[L2AdapterInterface, ...],
+        layouts: Callable[[], list[ObjectLayout]],
+    ) -> None:
+        """Build layouts once and run each adapter's advisory check.
+
+        The check is advisory and the registration already succeeded, so a
+        failure building the layouts or in one adapter is logged and contained.
+        """
+        try:
+            built = layouts()
+        except Exception:
+            logger.exception("Building object layouts for L2 checks failed")
+            return
+        for adapter in adapters:
+            try:
+                adapter.check_object_layouts(built)
+            except Exception:
+                logger.exception("L2 adapter object layout check failed")
 
     def _snapshot_adapters(
         self, include_closing: bool = False

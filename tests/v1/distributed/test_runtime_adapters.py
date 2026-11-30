@@ -13,7 +13,7 @@ periodic event notifier.
 # Standard
 from collections.abc import Callable, Iterator
 from dataclasses import replace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 import time
 
 # Third Party
@@ -39,6 +39,7 @@ from lmcache.v1.distributed.config import (
 )
 from lmcache.v1.distributed.l1_manager import DramL1Manager
 from lmcache.v1.distributed.l2_adapters import p2p_l2_adapter as p2p_mod
+from lmcache.v1.distributed.l2_adapters.base import ObjectLayout
 from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2Adapter,
@@ -346,6 +347,58 @@ class TestStorageManagerRuntimeAdapters:
             assert status["num_l2_adapters"] == 1
             assert status["store_controller"]["num_active_adapters"] == 1
             assert status["prefetch_controller"]["num_active_adapters"] == 1
+        finally:
+            sm.close()
+
+    def test_registration_builds_no_layouts_without_checking_adapters(
+        self, empty_storage_manager_config
+    ):
+        """A default setup never builds a registration's layouts."""
+        sm = StorageManager(empty_storage_manager_config)
+        try:
+            sm.add_l2_adapter(make_mock_config())
+            factory = MagicMock(side_effect=AssertionError("built layouts"))
+            sm.check_object_layouts(factory)
+            factory.assert_not_called()
+        finally:
+            sm.close()
+
+    def test_layout_checks_reach_checking_adapters(self, empty_storage_manager_config):
+        """Registrations and runtime additions reach adapters that check."""
+        layouts = [ObjectLayout("m", 0, False, MemoryLayoutDesc([], []))]
+        sm = StorageManager(empty_storage_manager_config)
+        try:
+            sm.set_object_layout_source(lambda: layouts)
+            with (
+                patch.object(
+                    MockL2Adapter,
+                    "checks_object_layouts",
+                    new_callable=PropertyMock,
+                    return_value=True,
+                ),
+                patch.object(
+                    MockL2Adapter,
+                    "check_object_layouts",
+                    side_effect=[None, RuntimeError("check failed"), None, None],
+                ) as check,
+            ):
+                sm.add_l2_adapter(make_mock_config())
+                check.assert_called_once_with(layouts)
+                # One adapter's failure is contained and the next still runs.
+                sm.add_l2_adapter(make_mock_config())
+                factory = MagicMock(return_value=layouts)
+                sm.check_object_layouts(factory)
+                factory.assert_called_once_with()
+                assert check.call_count == 4
+                # A failure building the layouts is contained too.
+                sm.check_object_layouts(MagicMock(side_effect=RuntimeError("build")))
+                assert check.call_count == 4
+                # Deleting the checking adapters leaves nothing to build for.
+                for desc, _ in sm.l2_adapters():
+                    sm.delete_l2_adapter(desc.index)
+                factory = MagicMock()
+                sm.check_object_layouts(factory)
+                factory.assert_not_called()
         finally:
             sm.close()
 

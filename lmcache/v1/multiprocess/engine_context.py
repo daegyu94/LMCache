@@ -18,10 +18,39 @@ from lmcache.v1.distributed.api import (
     ipc_key_to_object_keys,
 )
 from lmcache.v1.distributed.config import StorageManagerConfig
+from lmcache.v1.distributed.l2_adapters.base import ObjectLayout
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
 from lmcache.v1.multiprocess.session import SessionManager
+
+
+def object_layouts(
+    model_name: str,
+    group_layout_descs: dict[int, MemoryLayoutDesc],
+    group_unfull_chunk_layout_descs: dict[int, MemoryLayoutDesc] | None,
+) -> list[ObjectLayout]:
+    """Return a registration's object layouts for advisory adapter checks.
+
+    Args:
+        model_name: The registered model name.
+        group_layout_descs: Full-chunk layout of each object group.
+        group_unfull_chunk_layout_descs: Unfull-chunk layout of each object
+            group, or None when unfull chunks use the full-chunk layouts.
+
+    Returns:
+        One full-chunk layout per object group, then one unfull-chunk layout
+        per object group when they were registered.
+    """
+    layouts = [
+        ObjectLayout(model_name, group_id, False, desc)
+        for group_id, desc in group_layout_descs.items()
+    ]
+    layouts.extend(
+        ObjectLayout(model_name, group_id, True, desc)
+        for group_id, desc in (group_unfull_chunk_layout_descs or {}).items()
+    )
+    return layouts
 
 
 class ShmPoolInfo(TypedDict):
@@ -246,6 +275,23 @@ class LayoutDescRegistry:
 
             entry.ref_count -= 1
 
+    def snapshot_object_layouts(self) -> list[ObjectLayout]:
+        """Return the object layouts of every active registration.
+
+        Returns:
+            The ``object_layouts`` of each registered model and world size.
+        """
+        with self._lock:
+            return [
+                layout
+                for (model_name, _), entry in self._registry.items()
+                for layout in object_layouts(
+                    model_name,
+                    entry.group_layout_descs or {},
+                    entry.group_unfull_chunk_layout_descs,
+                )
+            ]
+
     def find(self, model_name: str, world_size: int) -> MemoryLayoutDesc | None:
         """Look up a layout descriptor by (model_name, world_size).
 
@@ -442,6 +488,9 @@ class MPCacheServerContext:
         )
         self._event_bus = get_event_bus()
         self._layout_desc_registry = LayoutDescRegistry()
+        self._storage_manager.set_object_layout_source(
+            self._layout_desc_registry.snapshot_object_layouts
+        )
 
     def close(self) -> None:
         """

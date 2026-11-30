@@ -28,7 +28,10 @@ from lmcache.v1.distributed.storage_manager import L1WriteCompletion, l1_owners_
 from lmcache.v1.gpu_connector.gds_context import GDSBufferRegistration
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
-from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
+from lmcache.v1.multiprocess.engine_context import (
+    MPCacheServerContext,
+    object_layouts,
+)
 from lmcache.v1.multiprocess.engine_module import (
     DiscoverableModule,
     EngineModule,
@@ -684,6 +687,11 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             "Registered KV cache for GPU ID %d with %d layers",
             instance_id,
             cache_context.num_layers,
+        )
+        self._ctx.storage_manager.check_object_layouts(
+            lambda: object_layouts(
+                model_name, group_layout_descs, group_unfull_chunk_layout_descs
+            )
         )
         return event_profile
 

@@ -15,6 +15,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Optional, ParamSpec, TypeVar, cast
+import math
 import threading
 
 if TYPE_CHECKING:
@@ -36,6 +37,7 @@ from lmcache.v1.distributed.l2_adapters.base import (
     AdapterUsage,
     L2AdapterInterface,
     L2TaskId,
+    ObjectLayout,
 )
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
@@ -88,6 +90,9 @@ _FDP_SLOT_REUSE_POLICIES = frozenset(
 # Segment size when slot size classes are on and slot_bytes is omitted: it only
 # bounds the largest object, so it need not match the registered sizes.
 _DEFAULT_SIZE_CLASS_SLOT_BYTES = 256 * 1024 * 1024
+
+# Mean checkpoint bytes per entry (measured), for the meta_total_bytes advice.
+_CHECKPOINT_ENTRY_BYTES = 220
 _FDP_CACHE_SALT_BUCKET_SEPARATOR = ":"
 _FDP_CACHE_SALT_FALLBACK_BUCKET_SAMPLE_LIMIT = 64
 
@@ -927,6 +932,93 @@ class RawBlockL2Adapter(L2AdapterInterface):
                 {salt: used for salt, used in by_salt.items() if used > 0}
             ),
         )
+
+    @property
+    def checks_object_layouts(self) -> bool:
+        """Whether registered layouts are checked: only with slot size classes."""
+        return self._slot_size_classes_enabled
+
+    def check_object_layouts(self, layouts: list[ObjectLayout]) -> None:
+        """Log how registered object sizes fit the segments and the checkpoint.
+
+        Logs the objects per segment of each layout, an error naming the
+        ``slot_bytes`` needed for a layout whose stride exceeds the segment
+        size (its stores fail), the largest stride as the smallest
+        ``slot_bytes`` that fits the whole set, and a warning when one
+        checkpoint copy cannot hold the index of a device full of the smallest
+        objects. With serde the sizes are upper bounds: an oversized stride
+        means the fit is not confirmed, objects per segment is a lower bound,
+        and the smallest fitting ``slot_bytes`` is an upper bound.
+
+        Args:
+            layouts: Registered object layouts.
+        """
+        if not layouts:
+            return
+        slot_bytes = self._core.slot_bytes
+        strides: list[int] = []
+        for layout in layouts:
+            payload_len = sum(
+                math.prod(shape) * dtype.itemsize
+                for shape, dtype in zip(
+                    layout.layout.shapes, layout.layout.dtypes, strict=True
+                )
+            )
+            stride = self._core.object_stride(payload_len)
+            strides.append(stride)
+            name = (
+                f"{self._core.device_path}: {layout.model_name} object group "
+                f"{layout.object_group_id} "
+                f"{'unfull' if layout.unfull else 'full'}-chunk objects"
+            )
+            if stride <= slot_bytes:
+                logger.info(
+                    "raw_block %s take %s%d per %d-byte segment (stride %d)",
+                    name,
+                    "at least " if layout.upper_bound else "",
+                    slot_bytes // stride,
+                    slot_bytes,
+                    stride,
+                )
+            else:
+                logger.error(
+                    "raw_block %s %s %d bytes but the segment size (slot_bytes) "
+                    "is %d; %s set slot_bytes to at least %d after clearing the "
+                    "metadata region",
+                    name,
+                    "may take up to" if layout.upper_bound else "take",
+                    stride,
+                    slot_bytes,
+                    "fit not confirmed;"
+                    if layout.upper_bound
+                    else "their stores fail;",
+                    stride,
+                )
+        largest = max(strides)
+        logger.info(
+            "raw_block %s: the smallest slot_bytes that fits every checked layout "
+            "is %s%d (configured %d)",
+            self._core.device_path,
+            "at most "
+            if any(
+                layout.upper_bound and stride == largest
+                for layout, stride in zip(layouts, strides, strict=True)
+            )
+            else "",
+            largest,
+            slot_bytes,
+        )
+        needed = 2 * _CHECKPOINT_ENTRY_BYTES * self._max_capacity_bytes // min(strides)
+        if needed > self._core.meta_total_bytes:
+            logger.warning(
+                "raw_block %s: a device full of %d-byte strides needs "
+                "meta_total_bytes of about %d (configured %d); stores fail "
+                "once the checkpoint index is full",
+                self._core.device_path,
+                min(strides),
+                needed,
+                self._core.meta_total_bytes,
+            )
 
     def get_memory_tags(self) -> MemoryTags:
         """Return local storage tags; remote when the adapter is shared."""

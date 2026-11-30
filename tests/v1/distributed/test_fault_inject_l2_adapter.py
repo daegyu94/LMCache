@@ -8,6 +8,7 @@ the lookup bitmap is left intact, using only public interface methods.
 """
 
 # Standard
+from unittest.mock import PropertyMock, patch
 import select
 import time
 
@@ -17,6 +18,7 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.l2_adapters.base import ObjectLayout
 from lmcache.v1.distributed.l2_adapters.fault_inject_l2_adapter import (
     FaultInjectL2Adapter,
 )
@@ -254,3 +256,24 @@ def test_rate_drop_within_tolerance():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_layout_check_is_forwarded_to_inner():
+    wrapper, inner = _make_adapter()
+    layouts = [ObjectLayout("m", 0, False, _EMPTY_LAYOUT)]
+    try:
+        assert not wrapper.checks_object_layouts
+        with (
+            patch.object(
+                MockL2Adapter,
+                "checks_object_layouts",
+                new_callable=PropertyMock,
+                return_value=True,
+            ),
+            patch.object(inner, "check_object_layouts") as check,
+        ):
+            assert wrapper.checks_object_layouts
+            wrapper.check_object_layouts(layouts)
+        check.assert_called_once_with(layouts)
+    finally:
+        wrapper.close()

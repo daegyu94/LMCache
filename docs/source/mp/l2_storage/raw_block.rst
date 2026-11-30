@@ -295,6 +295,15 @@ until an entry of that size fits the stored index; every checkpoint therefore
 holds the whole index. A single entry larger than an empty checkpoint copy
 (for example with very long ``cached_positions``) only fails its store.
 
+When an engine registers its KV cache through the LMCache-driven path, the
+adapter logs the stride and objects per segment of each object group's full and
+unfull chunks, an error naming the ``slot_bytes`` needed for any object larger
+than the segment, the smallest ``slot_bytes`` that fits all of them, and a
+warning when ``meta_total_bytes`` is too small by the rule above. A raw-block
+adapter added at runtime checks every registration the server holds, whatever
+path registered it. With serde the sizes are the serializer's upper bounds.
+The check is advisory and never fails the registration.
+
 Usage counts slots that hold committed objects (``slot_bytes`` each; parked
 slots and in-flight stores are not counted). Per ``cache_salt``, a slot's
 ``slot_bytes`` is split evenly among its objects, the remainder going to the

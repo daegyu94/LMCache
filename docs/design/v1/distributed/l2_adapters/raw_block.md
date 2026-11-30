@@ -275,6 +275,20 @@ that needs the metadata region cleared first.
   entries overlapping the failed read.
 - **Downgrade.** Clearing the metadata region is required: the default
   allocator would treat a slot holding only interior entries as free.
+- **Registration check.** `L2AdapterInterface.check_object_layouts` (default
+  no-op, gated by `checks_object_layouts`) receives each object group's full
+  and unfull layouts after an LMCache-driven KV cache registration, and every
+  registration in `LayoutDescRegistry` (any registration path) when an adapter
+  is added at runtime. `StorageManager` keeps the set of checking adapters up
+  to date on adapter lifecycle changes, builds the layouts lazily only when
+  that set is non-empty, and contains any adapter error. The serde and
+  fault-injection wrappers forward the hook; serde maps each layout to its
+  serializer estimate, an upper bound, and logs a failed estimate as "fit not
+  confirmed". Raw-block logs per layout the stride and
+  `k`, or an error naming the `slot_bytes` needed when the object exceeds the
+  segment, the largest stride as the smallest `slot_bytes` for the whole set,
+  and the `meta_total_bytes` the checkpoint budget needs. It runs only with
+  size classes on and never fails a registration.
 
 ## Configuration
 
