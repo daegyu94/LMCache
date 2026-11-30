@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Standard
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 import os
@@ -15,6 +16,7 @@ import torch
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import EvictionConfig
 from lmcache.v1.distributed.internal_api import L1MemoryDesc, L2AdapterListener
+from lmcache.v1.distributed.l2_adapters.base import ObjectLayout
 from lmcache.v1.distributed.l2_adapters.raw_block import encode_object_key
 from lmcache.v1.distributed.l2_adapters.raw_block.io_engine import (
     IoUringBlockIO,
@@ -36,6 +38,7 @@ from lmcache.v1.memory_management import (
 )
 from tests.v1.distributed.raw_block.test_utils import _RecordingRawDevice
 import lmcache.v1.distributed.l2_adapters.raw_block.core as raw_block_core
+import lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter as raw_block_adapter_mod
 
 _EMPTY_LAYOUT = MemoryLayoutDesc(shapes=[], dtypes=[])
 
@@ -857,5 +860,63 @@ def test_raw_block_l2_adapter_slot_size_classes_report_each_stored_key_once(
         assert result.bytes_transferred() == 4096 + 8192
         assert listener.stored == [[keys[0], keys[2]]]
         assert listener.stored_sizes == [[4096 + 4096, 4096 + 8192]]
+    finally:
+        adapter.close()
+
+
+@requires_raw_block_ext
+def test_raw_block_l2_adapter_checks_layouts_only_with_size_classes(
+    tmp_path: Path,
+) -> None:
+    dev_path = tmp_path / "dev.bin"
+    with open(dev_path, "wb") as f:
+        f.truncate(32 * 1024 * 1024)
+    config = _make_config(str(dev_path))
+    adapter = RawBlockL2Adapter(config)
+    try:
+        assert not adapter.checks_object_layouts
+    finally:
+        adapter.close()
+
+    config.slot_size_classes_enabled = True
+    adapter = RawBlockL2Adapter(config)
+    fits = ObjectLayout(
+        "m",
+        0,
+        unfull=False,
+        layout=MemoryLayoutDesc([torch.Size([1024])], [torch.float32]),
+    )
+    oversized = ObjectLayout(
+        "m",
+        1,
+        unfull=True,
+        layout=MemoryLayoutDesc([torch.Size([64 * 1024])], [torch.uint8]),
+        upper_bound=True,
+    )
+    try:
+        assert adapter.checks_object_layouts
+        with patch.object(raw_block_adapter_mod, "logger") as log:
+            adapter.check_object_layouts([fits, oversized])
+        infos = [call.args for call in log.info.call_args_list]
+        # 4 KiB payload: stride 8 KiB, 8 per 64 KiB slot.
+        assert any("group 0 full-chunk" in args[1] and 8 in args for args in infos)
+        # The serde upper bound of the largest stride sets the minimum.
+        assert any(
+            "smallest slot_bytes" in args[0] and args[2:] == ("at most ", 69632, 65536)
+            for args in infos
+        )
+        assert log.error.call_count == 1
+        error = log.error.call_args.args
+        assert "group 1 unfull-chunk" in error[1]
+        assert "fit not confirmed;" in error and error[-1] == 69632
+        # A device full of 8 KiB strides needs more than the 1 MiB metadata.
+        assert log.warning.call_count == 1
+        assert log.warning.call_args.args[3] == "about "
+        # With only serde estimates the sizing is a lower bound.
+        estimated = replace(fits, upper_bound=True)
+        with patch.object(raw_block_adapter_mod, "logger") as log:
+            adapter.check_object_layouts([estimated])
+        warning = log.warning.call_args.args
+        assert warning[3] == "at least about " and "lower-bound" in warning[-1]
     finally:
         adapter.close()

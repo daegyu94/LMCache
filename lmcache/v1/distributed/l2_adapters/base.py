@@ -82,6 +82,20 @@ class AdapterUsage:
         return self.total_bytes_used / self.total_capacity_bytes
 
 
+@dataclass(frozen=True)
+class ObjectLayout:
+    """One object layout of a registered KV cache, for advisory adapter checks."""
+
+    model_name: str
+    object_group_id: int
+    unfull: bool
+    """Whether this is the layout of a chunk shorter than the chunk size."""
+    layout: MemoryLayoutDesc
+    upper_bound: bool = False
+    """Whether ``layout`` bounds the stored bytes from above (a serde estimate)
+    instead of describing them exactly."""
+
+
 class L2AdapterInterface(ABC):
     """
     The abstracted interface for L2 I/O adapters.
@@ -540,6 +554,34 @@ class L2AdapterInterface(ABC):
                 },
             )
         )
+
+    #####################
+    # Layout Check Interface
+    #####################
+
+    @property
+    def checks_object_layouts(self) -> bool:
+        """Whether ``check_object_layouts`` does anything.
+
+        Callers skip collecting layouts for adapters that return False (the
+        default).
+        """
+        return False
+
+    def check_object_layouts(self, layouts: list[ObjectLayout]) -> None:
+        """Check registered object layouts against this adapter's configuration.
+
+        Called after a successful LMCache-driven KV cache registration, and,
+        when the adapter is added at runtime, with every registration in the
+        server's layout registry (any registration path). Advisory only:
+        implementations log problems; the storage manager logs and contains
+        any exception, because the registration has already succeeded. The
+        default does nothing.
+
+        Args:
+            layouts: Object layouts, one per object group and variant.
+        """
+        return None
 
     #####################
     # Eviction Interface

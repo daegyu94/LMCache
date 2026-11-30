@@ -377,3 +377,69 @@ def test_registry_rejects_shard_replication_not_matching_object_groups() -> None
             attn_desc=AttnWindowDesc(num_chunks_in_sw=[-1, 2]),
             shard_replication_desc=ShardReplicationDesc(group_tp_replicas=(4,)),
         )
+
+
+def test_lmcache_registration_passes_object_layouts_to_storage(
+    monkeypatch: pytest.MonkeyPatch,
+    stub_lmcache_native: Any,
+) -> None:
+    """A successful registration hands its layouts to the advisory L2 check."""
+    # First Party
+    from lmcache.v1.common.custom_types import EngineType
+    from lmcache.v1.distributed.api import MemoryLayoutDesc
+    from lmcache.v1.distributed.l2_adapters.base import ObjectLayout
+    from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
+    from lmcache.v1.multiprocess.modules import (
+        lmcache_driven_transfer as lmcache_driven_transfer_mod,
+    )
+
+    full = MemoryLayoutDesc(shapes=[torch.Size([2, 16, 32])], dtypes=[torch.float32])
+    unfull = MemoryLayoutDesc(shapes=[torch.Size([2, 4, 32])], dtypes=[torch.float32])
+    ctx = MagicMock()
+    ctx.default_chunk_size = 256
+    ctx.hash_algorithm_name = "blake3"
+    ctx.layout_desc_registry = LayoutDescRegistry()
+    monkeypatch.setattr(
+        lmcache_driven_transfer_mod,
+        "DeviceHostFuncDispatcher",
+        _FakeDeviceHostFuncDispatcher,
+    )
+    monkeypatch.setattr(
+        lmcache_driven_transfer_mod,
+        "create_cache_context",
+        lambda *args, **kwargs: _FakeGPUContext(),
+    )
+    monkeypatch.setattr(
+        lmcache_driven_transfer_mod,
+        "get_layout_desc",
+        lambda gpu_context, num_tokens, object_group_id=0: full,
+    )
+    monkeypatch.setattr(
+        lmcache_driven_transfer_mod,
+        "get_unfull_chunk_layout_desc",
+        lambda gpu_context, object_group_id: unfull,
+    )
+
+    module = lmcache_driven_transfer_mod.LMCacheDrivenTransferModule(ctx)
+    ctx.storage_manager.checks_object_layouts = False
+    module.register_kv_cache(
+        2, [], "model", 1, EngineType.VLLM, {}, [], event_profile=None
+    )
+    # No checking adapter: no callback is built and the manager is not called.
+    ctx.storage_manager.check_object_layouts.assert_not_called()
+    module.unregister_kv_cache(2)
+
+    ctx.storage_manager.checks_object_layouts = True
+    module.register_kv_cache(
+        1, [], "model", 1, EngineType.VLLM, {}, [], event_profile=None
+    )
+
+    expected = [
+        ObjectLayout("model", 0, unfull=False, layout=full),
+        ObjectLayout("model", 0, unfull=True, layout=unfull),
+    ]
+    (factory,), _ = ctx.storage_manager.check_object_layouts.call_args
+    assert factory() == expected
+    assert ctx.layout_desc_registry.snapshot_object_layouts() == expected
+    module.unregister_kv_cache(1)
+    assert ctx.layout_desc_registry.snapshot_object_layouts() == []
