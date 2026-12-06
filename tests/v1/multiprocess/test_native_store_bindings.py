@@ -212,3 +212,177 @@ def test_malformed_bindings_reject_the_store_without_binding(
 def test_invalid_binding_values_fail_at_construction(build: Any) -> None:
     with pytest.raises(ValueError):
         build()
+
+
+def test_lookup_binding_checks_share_store_rules() -> None:
+    module, _ = _event_module()
+    key = IPCCacheServerKey.from_token_ids(
+        "model", 1, 0, tuple(range(8)), start=0, end=8, request_id="id"
+    )
+    profiles = {"model": PROFILE}
+    module.find_event_profile = lambda model, world: profiles.get(model)
+    for bindings, model, first_chunk, num_chunks, match in (
+        ((_FIRST,), "other", 0, 1, "profile"),
+        ((_FIRST,), "model", 0, 2, "chunk range"),
+        ((), "model", 2, 0, "chunk range"),
+        ((_SECOND,), "model", 2, 1, "chunk range"),
+        ((_SECOND,), "model", 0, 1, "parent"),
+        ((_FIRST,), "model", 1, 1, "parent"),
+        ((replace(_FIRST, block_hashes=(1, 2, 3)),), "model", 0, 1, "geometry"),
+    ):
+        with pytest.raises(InvalidRequestError, match=match):
+            module.check_lookup_bindings(
+                replace(key, model_name=model, event_bindings=bindings),
+                first_chunk,
+                num_chunks,
+                4,
+            )
+    with pytest.raises(InvalidRequestError, match="unsalted"):
+        module.check_lookup_bindings(
+            replace(key, event_bindings=(_FIRST,), cache_salt="s"), 0, 1, 4
+        )
+    module.check_lookup_bindings(
+        replace(key, event_bindings=(_FIRST, _SECOND)), 0, 2, 4
+    )
+
+
+def test_lookup_candidate_is_retained_only_when_its_chunk_commits() -> None:
+    module, bus = _event_module(world_size=2)
+    module.find_event_profile = lambda model, world: PROFILE
+    key = IPCCacheServerKey.from_token_ids(
+        "model", 2, None, tuple(range(8)), start=4, end=8, request_id="id"
+    )
+    key = replace(key, event_bindings=(_SECOND,))
+    # One object per rank for the same chunk: one candidate.
+    ranks = [_event_key(2, rank=rank, world_size=2) for rank in (0, 1)]
+    module.offer_lookup_bindings(key, ranks[0], [ranks[0].chunk_hash], 1, 4)
+    bus.stop()
+    assert module.get_store_binding(ranks[0]) is None
+    # Rank 1 commits first; the candidate is keyed by content, not rank.
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=ranks[1:], l1_tag="one")
+    assert module.get_store_binding(ranks[0]) == (_SECOND, key.token_bytes[16:])
+    _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=ranks[1:], l1_tag="one")
+    assert module.get_store_binding(ranks[0]) is None
+    # The candidate was consumed: a later commit is not bound by it.
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=ranks[1:], l1_tag="one")
+    assert module.get_store_binding(ranks[0]) is None
+
+
+def test_lookup_candidate_follows_l1_notifications_queued_before_it() -> None:
+    """An older write and eviction still in the queue cannot consume it."""
+    module, bus = _event_module()
+    module.find_event_profile = lambda model, world: PROFILE
+    obj = _event_key(1)
+    key = IPCCacheServerKey.from_token_ids(
+        "model", 1, 0, (1, 2, 3, 4), start=0, end=4, request_id="id"
+    )
+    _bind_kv(bus, [obj])
+    for event_type in (EventType.L1_WRITE_FINISHED, EventType.L1_KEYS_EVICTED):
+        bus.publish(Event(event_type, metadata={"keys": [obj], "l1_tag": "old"}))
+    module.offer_lookup_bindings(
+        replace(key, event_bindings=(_FIRST,)), obj, [obj.chunk_hash], 0, 4
+    )
+    bus.publish(
+        Event(EventType.L1_WRITE_FINISHED, metadata={"keys": [obj], "l1_tag": "new"})
+    )
+    bus.stop()
+    assert module.get_store_binding(obj) == (_FIRST, key.token_bytes)
+
+
+def test_retained_store_binding_wins_over_a_lookup_candidate() -> None:
+    module, bus = _event_module()
+    module.find_event_profile = lambda model, world: PROFILE
+    obj = _event_key(1)
+    key = IPCCacheServerKey.from_token_ids(
+        "model", 1, 0, (1, 2, 3, 4), start=0, end=4, request_id="id"
+    )
+    module.bind_store(replace(key, event_bindings=(_FIRST,)), [obj], PROFILE, 4, "s")
+    other = replace(_FIRST, block_hashes=(7, 8))
+    module.offer_lookup_bindings(
+        replace(key, event_bindings=(other,)), obj, [obj.chunk_hash], 0, 4
+    )
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[obj], l1_tag="one")
+    _publish_kv(bus, EventType.MP_STORE_BINDINGS_RELEASED, transfer_key="s")
+    assert module.get_store_binding(obj) == (_FIRST, key.token_bytes)
+
+
+def test_lookup_candidate_from_an_earlier_profile_is_not_retained() -> None:
+    """Workers re-registered under another profile; the old candidate is stale."""
+    module, bus = _event_module()
+    profiles = {"model": PROFILE}
+    module.find_event_profile = lambda model, world: profiles.get(model)
+    obj = _event_key(1)
+    key = IPCCacheServerKey.from_token_ids(
+        "model", 1, 0, (1, 2, 3, 4), start=0, end=4, request_id="id"
+    )
+    module.offer_lookup_bindings(
+        replace(key, event_bindings=(_FIRST,)), obj, [obj.chunk_hash], 0, 4
+    )
+    bus.stop()  # The offer is queued under the old profile.
+    profiles["model"] = KVEventProfile("native-v2", 2)
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[obj], l1_tag="one")
+    assert module.get_store_binding(obj) is None
+    current = EventBinding(profiles["model"], (7, 8), None)
+    module.bind_store(
+        replace(key, event_bindings=(current,)), [obj], profiles["model"], 4, "s"
+    )
+    assert module.get_store_binding(obj) == (current, key.token_bytes)
+
+
+def test_lookup_checked_under_an_earlier_profile_keeps_the_current_candidate() -> None:
+    """A delayed offer from before a re-registration does not replace it."""
+    module, bus = _event_module()
+    profiles = {"model": PROFILE}
+    module.find_event_profile = lambda model, world: profiles.get(model)
+    obj = _event_key(1)
+    key = IPCCacheServerKey.from_token_ids(
+        "model", 1, 0, (1, 2, 3, 4), start=0, end=4, request_id="id"
+    )
+    profiles["model"] = KVEventProfile("native-v2", 2)
+    current = EventBinding(profiles["model"], (7, 8), None)
+    module.offer_lookup_bindings(
+        replace(key, event_bindings=(current,)), obj, [obj.chunk_hash], 0, 4
+    )
+    module.offer_lookup_bindings(
+        replace(key, event_bindings=(_FIRST,)), obj, [obj.chunk_hash], 0, 4
+    )
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[obj], l1_tag="one")
+    assert module.get_store_binding(obj) == (current, key.token_bytes)
+
+
+def test_store_replaces_a_lookup_binding_from_an_earlier_profile() -> None:
+    """Re-registered workers can STORE a chunk a LOOKUP bound under the old one."""
+    module, bus = _event_module()
+    profiles = {"model": PROFILE}
+    module.find_event_profile = lambda model, world: profiles.get(model)
+    obj = _event_key(1)
+    key = IPCCacheServerKey.from_token_ids(
+        "model", 1, 0, (1, 2, 3, 4), start=0, end=4, request_id="id"
+    )
+    module.offer_lookup_bindings(
+        replace(key, event_bindings=(_FIRST,)), obj, [obj.chunk_hash], 0, 4
+    )
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[obj], l1_tag="one")
+    assert module.get_store_binding(obj) == (_FIRST, key.token_bytes)
+
+    # Under the same profile a different STORE still conflicts.
+    other = replace(_FIRST, block_hashes=(5, 6))
+    with pytest.raises(InvalidRequestError, match="conflicting"):
+        module.bind_store(replace(key, event_bindings=(other,)), [obj], PROFILE, 4, "a")
+
+    profiles["model"] = KVEventProfile("native-v2", 2)
+    # A STORE admitted under the earlier profile cannot take it over.
+    with pytest.raises(InvalidRequestError, match="conflicting"):
+        module.bind_store(replace(key, event_bindings=(other,)), [obj], PROFILE, 4, "a")
+    current = EventBinding(profiles["model"], (7, 8), None)
+    module.bind_store(
+        replace(key, event_bindings=(current,)), [obj], profiles["model"], 4, "b"
+    )
+    _publish_kv(bus, EventType.MP_STORE_BINDINGS_RELEASED, transfer_key="b")
+    assert module.get_store_binding(obj) == (current, key.token_bytes)
+    # A STORE's binding is not replaced when the profile changes again.
+    profiles["model"] = PROFILE
+    with pytest.raises(InvalidRequestError, match="conflicting"):
+        module.bind_store(
+            replace(key, event_bindings=(_FIRST,)), [obj], PROFILE, 4, "c"
+        )

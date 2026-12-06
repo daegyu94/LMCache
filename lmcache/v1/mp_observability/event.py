@@ -70,6 +70,10 @@ class EventType(Enum):
     MP_STORE_START = "mp.store.start"
     MP_STORE_END = "mp.store.end"
     MP_STORE_BINDINGS_RELEASED = "mp.store.bindings_released"
+    # Native event-binding candidates of a LOOKUP's chunks, queued before its
+    # prefetch so they follow earlier L1 notifications. Metadata: ``candidates``
+    # (list of chunk scope, EventBinding and packed tokens).
+    MP_LOOKUP_BINDINGS = "mp.lookup.bindings"
     # Gather/DMA phase timings popped from the native plan executor by
     # TransferPhaseSampler on MP_*_END. Metadata: ``samples`` (list[tuple])
     # and ``ended_transfer_key`` (str, the ending transfer's key -- its

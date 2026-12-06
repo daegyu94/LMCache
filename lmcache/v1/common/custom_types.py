@@ -51,8 +51,9 @@ class KVEventProfile:
 class EventBinding:
     """Engine-native identities for one complete full-attention chunk.
 
-    The first hash follows parent_block_hash. The STORE already carries the
-    corresponding tokens in packed form; the server retains just that slice.
+    The first hash follows parent_block_hash. The STORE or LOOKUP already
+    carries the corresponding tokens in packed form; the server retains just
+    that slice.
     The profile's block size is measured in tokens.
     """
 
@@ -134,7 +135,7 @@ class IPCCacheServerKey:
     # instead of token_bytes. Defaulted, so payloads without it decode to b"".
     chunk_hashes: bytes = b""
 
-    # STORE-only metadata, independent of object identity and lookup keys.
+    # STORE and LOOKUP metadata, independent of object identity.
     event_bindings: tuple[EventBinding, ...] = field(default=(), compare=False)
 
     # Duplicated from ObjectKey — cannot import ObjectKey here due to
