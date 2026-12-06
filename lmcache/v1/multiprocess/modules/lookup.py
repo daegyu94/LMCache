@@ -2,6 +2,7 @@
 """LookupModule: lookup, prefetch polling, and session lifecycle."""
 
 # Standard
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 import threading
@@ -296,6 +297,13 @@ class LookupModule(DiscoverableModule):
     """
 
     module_name = "lookup"
+    # Set by the KV event module when cache events are enabled.
+    check_lookup_bindings: Callable[[IPCCacheServerKey, int, int, int], None] | None = (
+        None
+    )
+    offer_lookup_bindings: (
+        Callable[[IPCCacheServerKey, ObjectKey, Sequence[bytes], int, int], None] | None
+    ) = None
 
     @classmethod
     def create(cls, build_ctx: ModuleBuildContext) -> EngineModule | None:
@@ -361,6 +369,12 @@ class LookupModule(DiscoverableModule):
         Before a prefetch that could load from an L2 adapter, publishes the
         token bindings of the looked-up chunks for cache-event subscribers.
 
+        With cache events on, ``key.event_bindings`` may carry one native
+        binding per looked-up complete chunk: from ``start // chunk`` up to the
+        last complete chunk of ``[0, min(end, num_tokens))``.
+        They are checked before anything else and kept for chunks the
+        prefetch commits to L1 without a retained binding.
+
         Args:
             key: Cache key with request_id embedded.
             tp_size: Legacy wire field; ignored (kept for payload arity).
@@ -369,9 +383,20 @@ class LookupModule(DiscoverableModule):
             ValueError: If ``key`` carries chunk hashes while cache events
                 need token ids, or not one per complete chunk of
                 ``[0, end)`` (see ``check_chunk_hash_key``).
+            InvalidRequestError: If ``key.event_bindings`` is salted, the scope
+                has no event profile, or the bindings disagree with it or with
+                the looked-up range.
         """
         check_chunk_hash_key(self._ctx, key)
         model_name, world_size = key.model_name, key.world_size
+        checked_range = None
+        bound_key = key
+        if self.check_lookup_bindings is not None and key.event_bindings:
+            checked_range = self._looked_up_chunks(key)
+            self.check_lookup_bindings(key, *checked_range)
+        if key.event_bindings:
+            # Session and job state outlive the lookup; keep descriptors out.
+            key = replace(key, event_bindings=())
         self._ctx.event_bus.publish(
             Event(
                 event_type=EventType.MP_REQUEST_START,
@@ -575,6 +600,23 @@ class LookupModule(DiscoverableModule):
                         ],
                     },
                 )
+            )
+
+        # Before the prefetch can commit loaded chunks to L1. A re-registration
+        # since the check can change the geometry; the bindings then fit nothing.
+        if (
+            self.offer_lookup_bindings is not None
+            and checked_range == (start_chunk, len(suffix_hashes), chunk_size)
+            and token_hasher.chunk_size == chunk_size
+        ):
+            self.offer_lookup_bindings(
+                bound_key,
+                ipc_key_to_object_keys(
+                    key, suffix_hashes[:1], [0], shard_replication_desc
+                )[0][0],
+                suffix_hashes,
+                start_chunk,
+                chunk_size,
             )
 
         spec = PrefetchTaskSpec(
@@ -1199,6 +1241,22 @@ class LookupModule(DiscoverableModule):
         finish_lookup_read(
             self._ctx, session.lookup_ipc_key, list(l1_owners), l1_owners
         )
+
+    def _looked_up_chunks(self, key: IPCCacheServerKey) -> tuple[int, int, int]:
+        """Return the first looked-up complete chunk, their count and chunk size.
+
+        Matches the range ``lookup`` prefetches; all zero for an unregistered
+        scope, which has no event profile either.
+        """
+        try:
+            chunk_size = self._ctx.layout_desc_registry.get_chunk_size(
+                key.model_name, key.world_size
+            )
+        except ValueError:
+            return 0, 0, 0
+        num_complete = min(key.num_tokens, key.end) // chunk_size
+        first_chunk = min(max(0, key.start // chunk_size), num_complete)
+        return first_chunk, num_complete - first_chunk, chunk_size
 
     def _active_prefetch_count(self) -> int:
         """Return the number of active prefetch jobs (thread-safe)."""

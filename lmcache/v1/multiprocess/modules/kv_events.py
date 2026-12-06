@@ -3,7 +3,7 @@
 
 # Standard
 from collections import OrderedDict, deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from itertools import islice
 import threading
@@ -41,6 +41,7 @@ from lmcache.v1.multiprocess.modules.engine_driven_transfer import (
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
+from lmcache.v1.multiprocess.modules.lookup import LookupModule
 from lmcache.v1.multiprocess.request_handler import request_handler
 from lmcache.v1.transport.errors import InvalidRequestError
 from lmcache.v1.transport.futures import MessagingStream
@@ -61,11 +62,61 @@ def _chunk_key(key: ObjectKey) -> _ChunkKey:
     )
 
 
+def _no_event_profile(model_name: str, world_size: int) -> KVEventProfile | None:
+    """Profile lookup for a server without the LMCache-driven transfer path."""
+    return None
+
+
+def _check_chain(
+    op: str,
+    key: IPCCacheServerKey,
+    profile: KVEventProfile,
+    first_chunk: int,
+    chunk_size: int,
+) -> list[tuple[EventBinding, bytes]]:
+    """Check a request's bindings as one chain and slice each chunk's tokens.
+
+    Args:
+        op: Request name for error messages ("STORE" or "LOOKUP").
+        key: Key with at least one binding and packed tokens from 0.
+        profile: Profile every binding must carry.
+        first_chunk: Index of the chunk the first binding describes.
+        chunk_size: Number of tokens per complete storage chunk.
+
+    Returns:
+        One (binding, packed chunk tokens) pair per binding, in order.
+
+    Raises:
+        InvalidRequestError: The first parent does not match first_chunk, or a
+            binding's profile, block count or parent breaks the chain.
+    """
+    parent = key.event_bindings[0].parent_block_hash
+    if (first_chunk == 0) != (parent is None):
+        raise InvalidRequestError(f"native {op} binding has an invalid first parent")
+    checked = []
+    for i, binding in enumerate(key.event_bindings):
+        if (
+            binding.profile != profile
+            or binding.parent_block_hash != parent
+            or len(binding.block_hashes) * profile.block_size != chunk_size
+        ):
+            raise InvalidRequestError(
+                f"native {op} binding profile, block geometry or parent mismatch"
+            )
+        stride = chunk_size * TOKEN_STRIDE
+        start = (first_chunk + i) * stride
+        checked.append((binding, key.token_bytes[start : start + stride]))
+        parent = binding.block_hashes[-1]
+    return checked
+
+
 @dataclass
 class _BoundChunk:
     binding: EventBinding
     token_bytes: bytes
     pending: set[str] = field(default_factory=set)
+    # Promoted from a LOOKUP candidate rather than supplied by a STORE.
+    from_lookup: bool = False
 
 
 class CommittedKVResidency:
@@ -175,6 +226,7 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
     module_dependencies = (
         LMCacheDrivenTransferModule,
         EngineDrivenTransferModule,
+        LookupModule,
     )
 
     @classmethod
@@ -184,10 +236,24 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
             build_ctx.engine_context,
             kv_event_log_size=build_ctx.mp_config.kv_event_log_size,
         )
-        if module.enabled:
-            for dependency in build_ctx.built:
-                if isinstance(dependency, LMCacheDrivenTransferModule):
-                    dependency.bind_store_events = module.bind_store
+        if not module.enabled:
+            return module
+        transfer = next(
+            (
+                dependency
+                for dependency in build_ctx.built
+                if isinstance(dependency, LMCacheDrivenTransferModule)
+            ),
+            None,
+        )
+        # Profiles are registered on the LMCache-driven path only.
+        if transfer is not None:
+            transfer.bind_store_events = module.bind_store
+            module.find_event_profile = transfer.find_event_profile
+        for dependency in build_ctx.built:
+            if isinstance(dependency, LookupModule):
+                dependency.check_lookup_bindings = module.check_lookup_bindings
+                dependency.offer_lookup_bindings = module.offer_lookup_bindings
         return module
 
     def __init__(
@@ -220,12 +286,22 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
         self._announced: dict[_ChunkKey, int] = {}
         self._bound: dict[_ChunkKey, _BoundChunk] = {}
         self._pending_stores: dict[str, tuple[_ChunkKey, ...]] = {}
+        # Scope's registered event profile, set by create from the
+        # LMCache-driven transfer module; without it no scope has a profile.
+        self.find_event_profile: Callable[[str, int], KVEventProfile | None] = (
+            _no_event_profile
+        )
+        # LOOKUP descriptors, promoted to _bound when their chunk commits to L1.
+        self._lookup_candidates: OrderedDict[_ChunkKey, tuple[EventBinding, bytes]] = (
+            OrderedDict()
+        )
         if not self._kv_events_enabled:
             return
         self._ctx.event_bus.subscribe_drops(self._record_kv_event_loss)
         for event_type in (
             EventType.MP_TOKENS,
             EventType.MP_STORE_BINDINGS_RELEASED,
+            EventType.MP_LOOKUP_BINDINGS,
             EventType.L1_WRITE_FINISHED,
             EventType.L1_WRITE_FINISHED_AND_READ_RESERVED,
             EventType.L1_KEYS_EVICTED,
@@ -420,31 +496,16 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
                 "native STORE binding profile or chunk range mismatch"
             )
         prepared: dict[_ChunkKey, tuple[EventBinding, bytes]] = {}
-        parent = key.event_bindings[0].parent_block_hash
-        if (key.start == 0) != (parent is None):
-            raise InvalidRequestError(
-                "native STORE binding has an invalid first parent"
-            )
-        for i, (obj, binding) in enumerate(
-            zip(objects, key.event_bindings, strict=True)
-        ):
-            if (
-                binding.profile != profile
-                or binding.parent_block_hash != parent
-                or len(binding.block_hashes) * profile.block_size != chunk_size
-            ):
-                raise InvalidRequestError(
-                    "native STORE binding profile, block geometry or parent mismatch"
-                )
-            start = (key.start + i * chunk_size) * TOKEN_STRIDE
-            packed = key.token_bytes[start : start + chunk_size * TOKEN_STRIDE]
+        checked = _check_chain(
+            "STORE", key, profile, key.start // chunk_size, chunk_size
+        )
+        for obj, (binding, packed) in zip(objects, checked, strict=True):
             chunk = _chunk_key(obj)
             if chunk in prepared and prepared[chunk] != (binding, packed):
                 raise InvalidRequestError(
                     "conflicting native STORE binding within request"
                 )
             prepared[chunk] = binding, packed
-            parent = binding.block_hashes[-1]
         with self._kv_event_lock:
             if (
                 self._discard_until_empty
@@ -453,23 +514,131 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
                 raise InvalidRequestError(
                     "native STORE binding unavailable during event loss recovery"
                 )
+            # A STORE admitted under the scope's current profile may replace a
+            # LOOKUP binding from an earlier one; an older STORE may not.
+            current = self.find_event_profile(key.model_name, key.world_size)
+            replaces = {
+                chunk
+                for chunk in prepared
+                if profile == current and self._is_stale_lookup_binding(chunk, current)
+            }
             for chunk, (binding, packed) in prepared.items():
                 old = self._bound.get(chunk)
-                if old is not None and (
-                    old.binding != binding or old.token_bytes != packed
+                if (
+                    old is not None
+                    and chunk not in replaces
+                    and (old.binding != binding or old.token_bytes != packed)
                 ):
                     raise InvalidRequestError("conflicting native STORE binding")
             for chunk, (binding, packed) in prepared.items():
+                if chunk in replaces:
+                    self._bound[chunk] = _BoundChunk(
+                        binding, packed, self._bound[chunk].pending
+                    )
                 self._bound.setdefault(chunk, _BoundChunk(binding, packed)).pending.add(
                     transfer
                 )
             self._pending_stores[transfer] = tuple(prepared)
+
+    def check_lookup_bindings(
+        self,
+        key: IPCCacheServerKey,
+        first_chunk: int,
+        num_chunks: int,
+        chunk_size: int,
+    ) -> None:
+        """Validate a LOOKUP's bindings before the lookup changes any state.
+
+        Args:
+            key: LOOKUP key with packed tokens from 0 and one binding per
+                looked-up complete chunk.
+            first_chunk: Index of the first looked-up chunk.
+            num_chunks: Number of looked-up complete chunks.
+            chunk_size: Number of tokens per complete storage chunk.
+
+        Raises:
+            InvalidRequestError: The key is salted, the scope has no profile,
+                or the count, range, profile, geometry or parent chain disagree.
+        """
+        if key.cache_salt:
+            raise InvalidRequestError("native LOOKUP bindings require an unsalted key")
+        profile = self.find_event_profile(key.model_name, key.world_size)
+        if (
+            profile is None
+            or num_chunks <= 0
+            or len(key.event_bindings) != num_chunks
+            or (first_chunk + num_chunks) * chunk_size * TOKEN_STRIDE
+            > len(key.token_bytes)
+        ):
+            raise InvalidRequestError(
+                "native LOOKUP binding profile or chunk range mismatch"
+            )
+        _check_chain("LOOKUP", key, profile, first_chunk, chunk_size)
+
+    def offer_lookup_bindings(
+        self,
+        key: IPCCacheServerKey,
+        sample: ObjectKey,
+        chunk_hashes: Sequence[bytes],
+        first_chunk: int,
+        chunk_size: int,
+    ) -> None:
+        """Queue a checked LOOKUP's descriptors for chunks its prefetch may load.
+
+        A prefetch can commit chunks to L1 that this server's engine never
+        stored (loaded from L2 or a P2P peer). A descriptor is retained once
+        its chunk commits to L1 without one, and then lives like a STORE's.
+        Descriptors of chunks that never commit age out of a bounded cache.
+        They travel on the event bus so that L1 notifications queued before
+        the lookup cannot consume them.
+
+        Args:
+            key: LOOKUP key accepted by check_lookup_bindings.
+            sample: Any object key of the lookup; supplies the chunk scope.
+            chunk_hashes: Hashes of the looked-up complete chunks, in order,
+                one per binding.
+            first_chunk: Index of the first looked-up chunk.
+            chunk_size: Number of tokens per complete storage chunk.
+        """
+        scope = _chunk_key(sample)[:-1]
+        stride = chunk_size * TOKEN_STRIDE
+        candidates = []
+        for i, (chunk_hash, binding) in enumerate(
+            zip(chunk_hashes, key.event_bindings, strict=True)
+        ):
+            start = (first_chunk + i) * stride
+            candidates.append(
+                (
+                    (*scope, chunk_hash),
+                    binding,
+                    key.token_bytes[start : start + stride],
+                )
+            )
+        self._ctx.event_bus.publish(
+            Event(
+                event_type=EventType.MP_LOOKUP_BINDINGS,
+                metadata={"candidates": candidates},
+            )
+        )
 
     def get_store_binding(self, key: ObjectKey) -> tuple[EventBinding, bytes] | None:
         """Return the retained descriptor and packed chunk tokens, or None."""
         with self._kv_event_lock:
             state = self._bound.get(_chunk_key(key))
             return (state.binding, state.token_bytes) if state is not None else None
+
+    def _is_stale_lookup_binding(
+        self, chunk: _ChunkKey, current: KVEventProfile | None
+    ) -> bool:
+        """Whether a LOOKUP-promoted binding predates the scope's profile.
+
+        Workers that re-register under another profile while the chunk stays
+        in L1 may replace it; a STORE's binding is never replaced here.
+        """
+        state = self._bound.get(chunk)
+        return (
+            state is not None and state.from_lookup and state.binding.profile != current
+        )
 
     def _collect_binding(self, chunk: _ChunkKey) -> None:
         state = self._bound.get(chunk)
@@ -513,6 +682,7 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
                 self._residency.clear()
                 self._bound.clear()
                 self._pending_stores.clear()
+                self._lookup_candidates.clear()
                 self._announced.clear()
                 self._append_kv_event(_KIND_LOST, "", [])
             # Read the drop count before the queue: later overflow stays detectable.
@@ -532,6 +702,18 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
                 for chunk in self._pending_stores.pop(transfer, ()):
                     self._bound[chunk].pending.discard(transfer)
                     self._collect_binding(chunk)
+                return
+            if event.event_type == EventType.MP_LOOKUP_BINDINGS:
+                for chunk, binding, packed in event.metadata["candidates"]:
+                    # A lookup checked before a re-registration must not
+                    # replace a current candidate.
+                    if binding.profile != self.find_event_profile(chunk[0], chunk[1]):
+                        continue
+                    self._lookup_candidates[chunk] = binding, packed
+                    self._lookup_candidates.move_to_end(chunk)
+                if len(self._lookup_candidates) > _TOKEN_BINDING_CACHE_SIZE:
+                    while len(self._lookup_candidates) > _TOKEN_BINDING_CACHE_SIZE // 2:
+                        self._lookup_candidates.popitem(last=False)
                 return
             if event.event_type == EventType.MP_TOKENS:
                 for chunk_hash, tokens, parent in zip(
@@ -559,6 +741,20 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
             for chunk, key in chunks.items():
                 if evicted and self._bound:
                     self._collect_binding(chunk)
+                elif not evicted and chunk in self._lookup_candidates:
+                    current = self.find_event_profile(chunk[0], chunk[1])
+                    candidate = self._lookup_candidates.pop(chunk)
+                    # A candidate checked under an earlier registration is stale.
+                    if candidate[0].profile == current and (
+                        chunk not in self._bound
+                        or self._is_stale_lookup_binding(chunk, current)
+                    ):
+                        old = self._bound.get(chunk)
+                        self._bound[chunk] = _BoundChunk(
+                            *candidate,
+                            pending=old.pending if old is not None else set(),
+                            from_lookup=True,
+                        )
                 announced = self._announced.get(chunk)
                 if not self._residency.is_committed(key):
                     if announced is not None:

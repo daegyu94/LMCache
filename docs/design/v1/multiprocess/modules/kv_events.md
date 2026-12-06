@@ -107,3 +107,24 @@ then. Replay still uses the existing chunk records. Event loss drops
 pending and retained bindings together with the residency projection.
 Admission rejects supplied bindings while loss recovery is discarding queued
 events, since a release could otherwise be discarded without its reservation.
+
+A LOOKUP can carry the same descriptors for its looked-up complete chunks,
+from `start // chunk_size` to the last complete chunk of
+`[0, min(end, num_tokens))`, because a prefetch can commit
+chunks to L1 that this server's engine never stored: copies loaded from a
+shared L2 or a P2P peer. The server checks them against the scope's
+registered profile before the lookup publishes events, touches the session or
+submits a prefetch, and rejects a salted key, a scope without a profile, a
+count that does not match the range, or a broken chain. Accepted descriptors
+are only candidates with no reservation. They are queued on the event bus
+before the prefetch is submitted, so an L1 write or eviction queued earlier
+cannot consume them, and are kept in a bounded LRU cache. When a
+chunk commits to L1 and has no retained descriptor, its candidate becomes the
+retained descriptor and then lives like a STORE's. A candidate whose profile no
+longer matches the scope's registration (the workers re-registered under
+another profile) is dropped instead. A retained descriptor that came from a
+LOOKUP and predates the scope's current profile may be replaced by a STORE
+or by a newer candidate; a STORE's descriptor is never replaced. A retained descriptor always
+wins over a candidate, so a LOOKUP never conflicts with a STORE. Because a
+candidate holds no reservation, an abandoned, replaced or failed lookup leaves
+nothing to release; a candidate whose chunk never commits ages out.

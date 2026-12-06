@@ -953,6 +953,32 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         )
         return event_profile
 
+    def find_event_profile(
+        self, model_name: str, world_size: int
+    ) -> KVEventProfile | None:
+        """Return the KV event profile of a scope's live registrations.
+
+        Registration keeps every live registration of one model and world size
+        on the same profile, so any of them answers.
+
+        Args:
+            model_name: Registered model name.
+            world_size: Registered world size.
+
+        Returns:
+            The shared profile, or None when the scope has no registration or
+            registered without a profile.
+        """
+        with self._lock:
+            return next(
+                (
+                    entry.event_profile
+                    for entry in self._cache_contexts.values()
+                    if (entry.model_name, entry.world_size) == (model_name, world_size)
+                ),
+                None,
+            )
+
     @request_handler()
     def unregister_kv_cache(
         self, instance_id: int | None = None, worker_set_id: str | None = None
