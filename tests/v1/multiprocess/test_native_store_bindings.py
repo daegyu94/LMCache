@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Native STORE metadata is retained independently of the legacy event records."""
+"""Native STORE and LOOKUP descriptors, and the records they announce."""
 
 # Standard
 from dataclasses import replace
@@ -20,7 +20,6 @@ from lmcache.v1.multiprocess.modules import kv_events
 from lmcache.v1.transport.errors import InvalidRequestError
 from lmcache.v1.transport.grpc.method_registry import get_method_codec_registry
 from tests.v1.multiprocess.test_worker_liveness import (
-    _bind_kv,
     _event_key,
     _event_module,
     _publish_kv,
@@ -58,7 +57,6 @@ def test_binding_lifetime_follows_transfers_and_l1_owners(
         "model", 1, 0, (10, 11, 12, 13), start=0, end=4, request_id="id"
     )
     key = replace(key, event_bindings=(binding,))
-    _bind_kv(bus, [obj])
     module.bind_store(key, [obj], PROFILE, 4, "a")
     module.bind_store(key, [obj], PROFILE, 4, "b")
     _publish_kv(bus, EventType.MP_STORE_BINDINGS_RELEASED, transfer_key=first)
@@ -71,10 +69,10 @@ def test_binding_lifetime_follows_transfers_and_l1_owners(
     assert module.get_store_binding(obj) == (binding, key.token_bytes)
     _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=[obj], l1_tag="two")
     assert module.get_store_binding(obj) is None
-    events = module.read_kv_events("model", 0, 8).events
-    assert [(e.kind, e.block_hashes) for e in events] == [
-        ("stored", [obj.chunk_hash]),
-        ("removed", [obj.chunk_hash]),
+    events = module.read_kv_events("model", 0, 8, 1, PROFILE).events
+    assert [(e.kind, e.binding) for e in events] == [
+        ("stored", binding),
+        ("removed", binding),
     ]
 
 
@@ -140,7 +138,7 @@ def test_event_loss_discards_native_binding_even_with_pending_store() -> None:
     with pytest.raises(InvalidRequestError, match="loss recovery"):
         module.bind_store(replace(key, event_bindings=(b,)), [obj], PROFILE, 4, "new")
     bus.stop()
-    assert module.read_kv_events("model", 0, 8).lost
+    assert module.read_kv_events("model", 0, 8, 1, PROFILE).lost
     assert module.get_store_binding(obj) is None
 
 
@@ -277,7 +275,6 @@ def test_lookup_candidate_follows_l1_notifications_queued_before_it() -> None:
     key = IPCCacheServerKey.from_token_ids(
         "model", 1, 0, (1, 2, 3, 4), start=0, end=4, request_id="id"
     )
-    _bind_kv(bus, [obj])
     for event_type in (EventType.L1_WRITE_FINISHED, EventType.L1_KEYS_EVICTED):
         bus.publish(Event(event_type, metadata={"keys": [obj], "l1_tag": "old"}))
     module.offer_lookup_bindings(
@@ -387,7 +384,7 @@ def test_lookup_binding_from_an_earlier_profile_lives_until_l1_drops_it() -> Non
 
 def test_lookup_candidates_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     """Old candidates age out; the newest stay usable."""
-    monkeypatch.setattr(kv_events, "_TOKEN_BINDING_CACHE_SIZE", 4)
+    monkeypatch.setattr(kv_events, "_LOOKUP_CANDIDATE_CACHE_SIZE", 4)
     module, bus = _event_module()
     module.find_event_profile = lambda model, world: PROFILE
     key = IPCCacheServerKey.from_token_ids(
@@ -401,3 +398,39 @@ def test_lookup_candidates_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=objs, l1_tag="one")
     bound = [module.get_store_binding(obj) is not None for obj in objs]
     assert bound == [False] * 3 + [True] * 3
+
+
+def test_chunk_hash_key_cannot_bind_a_store() -> None:
+    """Such a key has no tokens, which a Stored record must carry."""
+    module, _ = _event_module()
+    obj = _event_key(1)
+    key = IPCCacheServerKey.from_chunk_hashes(
+        "model", 1, 0, [obj.chunk_hash], 0, 4, "id"
+    )
+    with pytest.raises(InvalidRequestError, match="chunk range"):
+        module.bind_store(
+            replace(key, event_bindings=(_FIRST,)), [obj], PROFILE, 4, "s"
+        )
+
+
+def test_lookup_hitting_l1_keeps_its_candidate_for_a_reload() -> None:
+    """The resident copy can leave before the lookup's prefetch loads it again."""
+    module, bus = _event_module()
+    module.find_event_profile = lambda model, world: PROFILE
+    obj = _event_key(1)
+    key = IPCCacheServerKey.from_token_ids(
+        "model", 1, 0, (1, 2, 3, 4), start=0, end=4, request_id="id"
+    )
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[obj])
+    module.offer_lookup_bindings(
+        replace(key, event_bindings=(_FIRST,)), obj, [obj.chunk_hash], 0, 4
+    )
+    _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=[obj])
+    assert module.get_store_binding(obj) is None
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[obj])
+    events = module.read_kv_events("model", 0, 8, 1, PROFILE).events
+    assert [(e.kind, e.binding) for e in events] == [
+        ("stored", _FIRST),
+        ("removed", _FIRST),
+        ("stored", _FIRST),
+    ]

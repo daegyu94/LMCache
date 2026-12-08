@@ -60,8 +60,8 @@ class _LayoutDescEntry:
 def check_chunk_hash_key(ctx: "MPCacheServerContext", key: IPCCacheServerKey) -> None:
     """Reject a chunk-hash key the server cannot use.
 
-    KV-event and coordinator reporting bind every stored chunk to its token
-    ids (``MP_TOKENS``) and drop store records that have none. A key carrying
+    Coordinator reporting binds every stored chunk to its token ids
+    (``MP_TOKENS``) and drops store records that have none. A key carrying
     client-computed chunk hashes has no token ids, so its stores would never
     be reported. Its hashes must also be one per complete chunk of
     ``[0, end)`` at the registration's chunk size (see
@@ -81,10 +81,9 @@ def check_chunk_hash_key(ctx: "MPCacheServerContext", key: IPCCacheServerKey) ->
     if ctx.event_bus.has_subscribers(EventType.MP_TOKENS):
         raise ValueError(
             "Keys carrying client-computed chunk hashes have no token ids, "
-            "which KV-event and coordinator reporting need; start the server "
-            "with --kv-event-log-size 0 (or --disable-observability) and "
-            "without --coordinator-event-reporting or --trace-level events, "
-            "or turn off client chunk hashes"
+            "which coordinator reporting needs; start the server without "
+            "--coordinator-event-reporting or --trace-level events, or turn "
+            "off client chunk hashes"
         )
     registry = ctx.layout_desc_registry
     if registry.find(key.model_name, key.world_size) is not None:

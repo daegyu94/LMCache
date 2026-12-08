@@ -32,8 +32,10 @@ from lmcache.v1.common.custom_types import (
     BlockAllocationRecord,
     CBMatchResult,
     CBUnifiedLookupResult,
+    EventBinding,
     IPCCacheServerKey,
     KVEventBatch,
+    KVEventProfile,
     KVEventRecord,
     PrepareRetrieveResponse,
     PrepareStoreResponse,
@@ -100,6 +102,9 @@ from lmcache.v1.transport.server_module import (
     ServerModuleCallResponse,
 )
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
+
+PROFILE = KVEventProfile("native-v1", 1)
+
 
 _GRPC_MODULE_TYPES = (
     LookupModule,
@@ -650,7 +655,9 @@ def test_response_encoder_compiles_its_codec_once(
     encode = proto_codec.compile_response_encoder_for_type(
         kv_event_service_pb2.KVEventBatch, KVEventBatch
     )
-    record = KVEventRecord(1, "stored", "cpu", "model", [b"h"], None, [1, 2, 3])
+    record = KVEventRecord(
+        1, "stored", "CPU", "model", 1, EventBinding(PROFILE, (b"h",), None), b"tokens"
+    )
     batch = KVEventBatch(True, 1, 2, False, [record])
 
     first = encode(batch).SerializeToString()
@@ -874,7 +881,13 @@ def test_stalled_stream_subscriber_stops_server_reads(grpc_server_mode: str) -> 
     class Module:
         @request_handler()
         def subscribe_kv_events(
-            self, instance_id: int, model_name: str, cursor: int, max_events: int
+            self,
+            instance_id: int,
+            model_name: str,
+            cursor: int,
+            max_events: int,
+            world_size: int,
+            profile: KVEventProfile,
         ) -> MessagingStream[KVEventBatch]:
             def read(closed: threading.Event) -> KVEventBatch:
                 nonlocal reads
@@ -882,7 +895,13 @@ def test_stalled_stream_subscriber_stops_server_reads(grpc_server_mode: str) -> 
                     raise StopIteration
                 reads += 1
                 record = KVEventRecord(
-                    reads, "store", "cpu", model_name, [b"h"], None, [1] * 4096
+                    reads,
+                    "stored",
+                    "CPU",
+                    model_name,
+                    1,
+                    EventBinding(PROFILE, (b"h",), None),
+                    bytes(16384),
                 )
                 return KVEventBatch(True, 1, reads, False, [record])
 
@@ -900,7 +919,7 @@ def test_stalled_stream_subscriber_stops_server_reads(grpc_server_mode: str) -> 
     server.start()
     client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{server.bound_port}")  # type: ignore[abstract]
     try:
-        stream = client.subscribe_kv_events(1, "model", 0, 16)
+        stream = client.subscribe_kv_events(1, "model", 0, 16, 1, PROFILE)
         next(stream)
         # Reads stop once the flow-control window is full.
         deadline = time.monotonic() + 10
@@ -957,7 +976,13 @@ def test_kv_event_subscriber_resubscribes_after_stream_handler_error(
     class Module:
         @request_handler()
         def subscribe_kv_events(
-            self, instance_id: int, model_name: str, cursor: int, max_events: int
+            self,
+            instance_id: int,
+            model_name: str,
+            cursor: int,
+            max_events: int,
+            world_size: int,
+            profile: KVEventProfile,
         ) -> MessagingStream[KVEventBatch]:
             nonlocal subscriptions
             subscriptions += 1
@@ -996,7 +1021,7 @@ def test_kv_event_subscriber_resubscribes_after_stream_handler_error(
             if isinstance(update, KVEventBatch) and update.incarnation == 2:
                 resubscribed.set()
 
-    subscriber = MPKVEventSubscriber(client, 1, "model", on_update)
+    subscriber = MPKVEventSubscriber(client, 1, "model", 1, PROFILE, on_update)
     try:
         subscriber.start()
         assert resubscribed.wait(10)

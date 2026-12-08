@@ -46,8 +46,7 @@ from lmcache.v1.multiprocess.request_handler import request_handler
 from lmcache.v1.transport.errors import InvalidRequestError
 from lmcache.v1.transport.futures import MessagingStream
 
-_KIND_LOST = "lost"
-_TOKEN_BINDING_CACHE_SIZE = 65536
+_LOOKUP_CANDIDATE_CACHE_SIZE = 65536
 _ChunkKey = tuple[str, int, str, tuple[tuple[str, str], ...], bytes]
 
 
@@ -165,28 +164,29 @@ class CommittedKVResidency:
         """Return whether any rank/group of this chunk still has an L1 owner."""
         return chunk in self._owners
 
-    def is_committed(self, key: ObjectKey) -> bool:
+    def is_committed(self, chunk: _ChunkKey) -> bool:
         """Return whether every distinct registered group shard has an L1 copy.
 
         Args:
-            key: Any object identifying the chunk's model, world, salt, tags and hash.
+            chunk: The chunk's model, world size, salt, tags and hash.
 
         Returns:
             False for missing or empty registered geometry, or an
             incomplete chunk. TP replicas require one object per DCP shard.
             Different L1 tags may supply different required objects.
         """
-        world_size = ObjectKey.WorldSizeFromKVRank(key.kv_rank)
-        geometry = self._layouts.find_group_shard_geometry(key.model_name, world_size)
+        model_name, world_size = chunk[:2]
+        geometry = self._layouts.find_group_shard_geometry(model_name, world_size)
         if not world_size or geometry is None:
             return False
-        objects = self._owners.get(_chunk_key(key))
+        objects = self._owners.get(chunk)
         if not objects:
             return False
+        identity = next(iter(objects)).identity
         groups, replication = geometry
         return all(
             ObjectKey(
-                identity=key.identity,
+                identity=identity,
                 kv_rank=ObjectKey.ComputeKVRank(world_size, rank, world_size, rank),
                 object_group_id=group,
             )
@@ -205,7 +205,7 @@ class CommittedKVResidency:
 
 
 class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
-    """Own CPU event records, token bindings, and event subscriptions.
+    """Own CPU event records, native bindings, and event subscriptions.
 
     Args:
         ctx: Shared engine context providing the event bus.
@@ -277,11 +277,10 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
         self._kv_event_dropped = self._kv_event_lost_markers = 0
         self._discard_until_empty = False
         self._kv_event_unbound_stores = 0
-        self._kv_event_bindings: OrderedDict[
-            bytes, tuple[tuple[int, ...], bytes | None]
-        ] = OrderedDict()
         self._residency = CommittedKVResidency(ctx.layout_desc_registry)
-        self._announced: dict[_ChunkKey, int] = {}
+        # Latest Stored record of each announced chunk: a Removed repeats the
+        # identities that were published, whatever the chunk is bound to by then.
+        self._announced: dict[_ChunkKey, KVEventRecord] = {}
         self._bound: dict[_ChunkKey, _BoundChunk] = {}
         self._pending_stores: dict[str, tuple[_ChunkKey, ...]] = {}
         # Scope's registered event profile, set by create from the
@@ -289,7 +288,8 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
         self.find_event_profile: Callable[[str, int], KVEventProfile | None] = (
             _no_event_profile
         )
-        # LOOKUP descriptors, promoted to _bound when their chunk commits to L1.
+        # LOOKUP descriptors, promoted to _bound when their chunk commits to L1
+        # or, for an L1 hit, as soon as they arrive.
         self._lookup_candidates: OrderedDict[_ChunkKey, tuple[EventBinding, bytes]] = (
             OrderedDict()
         )
@@ -297,7 +297,6 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
             return
         self._ctx.event_bus.subscribe_drops(self._record_kv_event_loss)
         for event_type in (
-            EventType.MP_TOKENS,
             EventType.MP_STORE_BINDINGS_RELEASED,
             EventType.MP_LOOKUP_BINDINGS,
             EventType.L1_WRITE_FINISHED,
@@ -378,24 +377,57 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
 
     @request_handler()
     def subscribe_kv_events(
-        self, instance_id: int, model_name: str, cursor: int, max_events: int
+        self,
+        instance_id: int,
+        model_name: str,
+        cursor: int,
+        max_events: int,
+        world_size: int,
+        profile: KVEventProfile,
     ) -> MessagingStream[KVEventBatch]:
-        """Subscribe to CPU changes, replaying records after cursor.
+        """Subscribe to one profile's CPU changes, replaying records after cursor.
 
         Sends an initial status batch, then waits for matching events or loss.
         Each instance identity owns at most one subscription. Closing it or
-        expiring its liveness wakes its reader. Raises ValueError for invalid
-        cursor/page size. Slow subscribers share the bounded replay log.
+        expiring its liveness wakes its reader. Slow subscribers share the
+        bounded replay log.
+
+        Args:
+            instance_id: Subscription identity, refreshed by PING.
+            model_name: Registered model name.
+            cursor: Last sequence number already seen; 0 replays the whole log.
+            max_events: Records per batch, in [1, 1024].
+            world_size: Registered KV world size.
+            profile: Native identity contract of the subscribing engine.
+
+        Returns:
+            A stream of batches holding only this scope's and profile's records.
+
+        Raises:
+            InvalidRequestError: The cursor, world size or page size is invalid, or the
+                scope's live registrations use another profile. A scope without
+                a registered profile is accepted: after a server restart the
+                scheduler can reconnect before its workers register again.
         """
-        if cursor < 0 or not 0 < max_events <= 1024:
-            raise ValueError("cursor must be >= 0 and max_events must be in [1, 1024]")
+        if cursor < 0 or world_size <= 0 or not 0 < max_events <= 1024:
+            raise InvalidRequestError(
+                "cursor must be >= 0, world_size positive and max_events in [1, 1024]"
+            )
+        registered = self.find_event_profile(model_name, world_size)
+        if registered is not None and registered != profile:
+            raise InvalidRequestError(
+                f"KV event profile does not match the registration of model "
+                f"{model_name!r}, world size {world_size}"
+            )
         first = True
 
         def read(closed: threading.Event) -> KVEventBatch:
             nonlocal cursor, first
             with self._kv_event_lock:
                 while not closed.is_set():
-                    batch = self.read_kv_events(model_name, cursor, max_events)
+                    batch = self.read_kv_events(
+                        model_name, cursor, max_events, world_size, profile
+                    )
                     cursor = batch.next_cursor
                     if not first and not batch.enabled:
                         raise StopIteration
@@ -421,9 +453,14 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
         return stream
 
     def read_kv_events(
-        self, model_name: str, cursor: int, max_events: int
+        self,
+        model_name: str,
+        cursor: int,
+        max_events: int,
+        world_size: int,
+        profile: KVEventProfile,
     ) -> KVEventBatch:
-        """Read up to max_events records for model_name after cursor.
+        """Read up to max_events records of one scope and profile after cursor.
 
         Returns a restart/loss marker and the next cursor in KVEventBatch.
         Raises ValueError for a negative cursor or nonpositive page size.
@@ -438,15 +475,16 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
                 last = self._kv_event_next_seq - 1
                 first = self._kv_event_log[0].seq if self._kv_event_log else last + 1
                 lost = cursor + 1 < first or cursor > last
-                next_cursor = min(cursor, last)
+                next_cursor = max(first - 1, min(cursor, last))
                 for record in islice(
                     self._kv_event_log, max(0, cursor + 1 - first), None
                 ):
                     next_cursor = record.seq
-                    if record.kind == _KIND_LOST:
-                        lost = True
-                        records.clear()
-                    elif record.model_name == model_name:
+                    if (
+                        record.model_name == model_name
+                        and record.world_size == world_size
+                        and record.binding.profile == profile
+                    ):
                         records.append(record)
                         if len(records) == max_events:
                             break
@@ -485,7 +523,8 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
             not key.event_bindings
             or profile is None
             or key.start % chunk_size
-            or key.end > key.num_tokens
+            # A chunk-hash key carries no tokens to announce.
+            or key.end * TOKEN_STRIDE > len(key.token_bytes)
             or not 0 <= key.start < key.end
             or len(objects) != len(key.event_bindings)
             or len(objects) != (key.end - key.start) // chunk_size
@@ -523,6 +562,9 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
                     transfer
                 )
             self._pending_stores[transfer] = tuple(prepared)
+            # The chunk may already be in L1, stored or loaded without a binding.
+            for chunk in prepared:
+                self._sync_announcement(chunk)
 
     def check_lookup_bindings(
         self,
@@ -571,7 +613,7 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
 
         A prefetch can commit chunks to L1 that this server's engine never
         stored (loaded from L2 or a P2P peer). A descriptor is retained once
-        its chunk commits to L1 without one, and then lives like a STORE's.
+        its chunk is in L1 without one, and then lives like a STORE's.
         Descriptors of chunks that never commit age out of a bounded cache.
         They travel on the event bus so that L1 notifications queued before
         the lookup cannot consume them.
@@ -620,28 +662,77 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
         ):
             del self._bound[chunk]
 
+    def _promote_candidate(self, chunk: _ChunkKey, keep: bool = False) -> None:
+        """Retain a resident chunk's LOOKUP candidate unless a binding wins.
+
+        ``keep`` leaves it cached for the lookup's own load, which follows an
+        eviction of the copy that was resident when the lookup arrived.
+        """
+        candidate = (
+            self._lookup_candidates.get(chunk)
+            if keep
+            else self._lookup_candidates.pop(chunk, None)
+        )
+        if candidate is None:
+            return
+        current = self.find_event_profile(chunk[0], chunk[1])
+        # A candidate checked under an earlier registration is stale.
+        if candidate[0].profile == current and chunk not in self._bound:
+            self._bound[chunk] = _BoundChunk(*candidate)
+
+    def _sync_announcement(self, chunk: _ChunkKey, wrote: bool = False) -> None:
+        """Publish the difference between a chunk's announcement and its state.
+
+        A chunk is announced while it is committed and bound, whichever came
+        first. A replaced binding withdraws the old identities first.
+
+        Args:
+            chunk: The chunk whose residency or binding may have changed.
+            wrote: An L1 write just finished, so a Stored record that aged out
+                of the replay log is published again.
+        """
+        state = self._bound.get(chunk)
+        committed = self._residency.is_committed(chunk)
+        announced = self._announced.get(chunk)
+        if announced is not None:
+            if committed and state is not None and announced.binding == state.binding:
+                if not wrote or announced.seq >= self._kv_event_log[0].seq:
+                    return
+            else:
+                del self._announced[chunk]
+                self._append_kv_event(
+                    KV_EVENT_KIND_REMOVED, chunk, announced.binding, b""
+                )
+        if not committed:
+            return
+        if state is None:
+            self._kv_event_unbound_stores += wrote
+            return
+        self._announced[chunk] = self._append_kv_event(
+            KV_EVENT_KIND_STORED, chunk, state.binding, state.token_bytes
+        )
+
     def _append_kv_event(
         self,
         kind: str,
-        model_name: str,
-        hashes: list[bytes],
-        parent: bytes | None = None,
-        tokens: Sequence[int] = (),
-    ) -> None:
+        chunk: _ChunkKey,
+        binding: EventBinding,
+        token_bytes: bytes,
+    ) -> KVEventRecord:
         """Append a sequenced record while holding the event lock."""
-        self._kv_event_log.append(
-            KVEventRecord(
-                seq=self._kv_event_next_seq,
-                kind=kind,
-                medium=KV_EVENT_MEDIUM_CPU,
-                model_name=model_name,
-                block_hashes=hashes,
-                parent_block_hash=parent,
-                token_ids=list(tokens),
-            )
+        record = KVEventRecord(
+            seq=self._kv_event_next_seq,
+            kind=kind,
+            medium=KV_EVENT_MEDIUM_CPU,
+            model_name=chunk[0],
+            world_size=chunk[1],
+            binding=binding,
+            token_bytes=token_bytes,
         )
+        self._kv_event_log.append(record)
         self._kv_event_next_seq += 1
         self._kv_event_lock.notify_all()
+        return record
 
     def _record_kv_event_loss(self) -> None:
         """Wake subscribers even when the final eviction was dropped."""
@@ -655,12 +746,16 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
                 self._pending_stores.clear()
                 self._lookup_candidates.clear()
                 self._announced.clear()
-                self._append_kv_event(_KIND_LOST, "", [])
+                # Skipping a sequence number leaves every earlier cursor behind
+                # the log, which read_kv_events reports as loss.
+                self._kv_event_log.clear()
+                self._kv_event_next_seq += 1
+                self._kv_event_lock.notify_all()
             # Read the drop count before the queue: later overflow stays detectable.
             self._discard_until_empty = self._ctx.event_bus.queue_depth() > 0
 
     def _record_kv_event(self, event: Event) -> None:
-        """Translate bus events to ordered records; token bindings precede writes."""
+        """Join native bindings with committed residency into ordered records."""
         with self._kv_event_lock:
             if (
                 self._discard_until_empty
@@ -686,65 +781,30 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
                         continue
                     self._lookup_candidates[chunk] = binding, packed
                     self._lookup_candidates.move_to_end(chunk)
-                if len(self._lookup_candidates) > _TOKEN_BINDING_CACHE_SIZE:
-                    while len(self._lookup_candidates) > _TOKEN_BINDING_CACHE_SIZE // 2:
+                    # An L1 hit commits nothing, so bind a resident chunk now.
+                    if self._residency.has_objects(chunk):
+                        self._promote_candidate(chunk, keep=True)
+                        self._sync_announcement(chunk)
+                if len(self._lookup_candidates) > _LOOKUP_CANDIDATE_CACHE_SIZE:
+                    while (
+                        len(self._lookup_candidates) > _LOOKUP_CANDIDATE_CACHE_SIZE // 2
+                    ):
                         self._lookup_candidates.popitem(last=False)
-                return
-            if event.event_type == EventType.MP_TOKENS:
-                for chunk_hash, tokens, parent in zip(
-                    event.metadata["chunk_hashes"],
-                    event.metadata["token_chunks"],
-                    event.metadata["parent_hashes"],
-                    strict=True,
-                ):
-                    self._kv_event_bindings[chunk_hash] = (tuple(tokens), parent)
-                    self._kv_event_bindings.move_to_end(chunk_hash)
-                if len(self._kv_event_bindings) > _TOKEN_BINDING_CACHE_SIZE:
-                    while len(self._kv_event_bindings) > _TOKEN_BINDING_CACHE_SIZE // 2:
-                        self._kv_event_bindings.popitem(last=False)
                 return
             keys: list[ObjectKey] = event.metadata["keys"]
             l1_tag: str = event.metadata["l1_tag"]
             evicted = event.event_type == EventType.L1_KEYS_EVICTED
-            chunks: dict[_ChunkKey, ObjectKey] = {}
+            # Ordered and distinct: a batch names a chunk once per rank and group.
+            chunks: dict[_ChunkKey, None] = {}
             for key in keys:
                 if evicted:
                     self._residency.evict(key, l1_tag)
                 else:
                     self._residency.commit(key, l1_tag)
-                chunks[_chunk_key(key)] = key
-            for chunk, key in chunks.items():
-                if evicted and self._bound:
-                    self._collect_binding(chunk)
-                elif not evicted and chunk in self._lookup_candidates:
-                    current = self.find_event_profile(chunk[0], chunk[1])
-                    candidate = self._lookup_candidates.pop(chunk)
-                    # A candidate checked under an earlier registration is stale.
-                    if candidate[0].profile == current and chunk not in self._bound:
-                        self._bound[chunk] = _BoundChunk(*candidate)
-                announced = self._announced.get(chunk)
-                if not self._residency.is_committed(key):
-                    if announced is not None:
-                        del self._announced[chunk]
-                        self._append_kv_event(
-                            KV_EVENT_KIND_REMOVED, key.model_name, [key.chunk_hash]
-                        )
-                    continue
+                chunks[_chunk_key(key)] = None
+            for chunk in chunks:
                 if evicted:
-                    continue
-                # Refresh aged-out records on a new commit so replay can recover.
-                if announced is not None and announced >= self._kv_event_log[0].seq:
-                    continue
-                binding = self._kv_event_bindings.get(key.chunk_hash)
-                if binding is None:
-                    self._kv_event_unbound_stores += 1
-                    continue
-                tokens, parent = binding
-                self._announced[chunk] = self._kv_event_next_seq
-                self._append_kv_event(
-                    KV_EVENT_KIND_STORED,
-                    key.model_name,
-                    [key.chunk_hash],
-                    parent,
-                    tokens,
-                )
+                    self._collect_binding(chunk)
+                else:
+                    self._promote_candidate(chunk)
+                self._sync_announcement(chunk, wrote=not evicted)

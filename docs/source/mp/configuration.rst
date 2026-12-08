@@ -216,10 +216,10 @@ Source: ``lmcache/v1/multiprocess/config.py``
        prefetch copy (``--l2-prefetch-policy skip_l1``, which
        ``--enable-p2p-write`` selects) is removed again when its reader
        finishes.
-       Events still carry LMCache chunk hashes and chunk size; native engine
-       block identities are separate work.
-       Must be ``0`` for clients that send chunk hashes instead of tokens;
-       see :ref:`mp-client-chunk-hashes`.
+       Events carry the engine's own block hashes and block size, taken from
+       its STORE and LOOKUP requests, so a router can match them with the
+       engine's GPU events. Chunks stored or loaded without them, including
+       those of salted requests, are cached but not announced.
        With the channel enabled, Stored requires a committed L1 copy of every
        distinct shard of each registered object group, as determined by its
        TP replication and DCP sharding, within the same salt and identity tags.
@@ -227,8 +227,8 @@ Source: ``lmcache/v1/multiprocess/config.py``
        placement; losing the final copy of a required object does.
        Duplicate commits are suppressed while the
        Stored record remains in the replay log. A later commit refreshes an
-       aged-out record. EventBus loss clears the ownership projection and
-       requires fresh commits for every required object.
+       aged-out record. EventBus loss clears the ownership projection and the
+       bindings, and requires fresh commits and bindings.
    * - ``--worker-reap-timeout-seconds``
      - ``120.0``
      - Silence budget (seconds) after which a worker that has sent at
@@ -344,19 +344,18 @@ This key form has these requirements:
   sees an empty token prefix: lookups report no hit and stores and retrieves
   fail. Turn the client option on only after every server it talks to runs a
   version that supports it.
-- **KV events and coordinator reporting must be off.** Both bind every stored
-  chunk to its token ids, which these keys do not have, and the KV-event
-  channel is on by default (``--kv-event-log-size 32768``). While either is
-  enabled, the server rejects these keys with an error naming the flags. Start
-  the server with ``--kv-event-log-size 0`` (or ``--disable-observability``),
-  without ``--coordinator-event-reporting``, and without
-  ``--trace-level events``.
+- **Coordinator reporting must be off.** It binds every stored chunk to its
+  token ids, which these keys do not have. While it is enabled, the server
+  rejects these keys with an error naming the flags. Start the server without
+  ``--coordinator-event-reporting`` and without ``--trace-level events``.
+- **No KV events.** Chunks stored with these keys are not announced, because a
+  KV event carries the chunk's tokens.
 
 Example:
 
 .. code-block:: bash
 
-   lmcache server        --hash-algorithm blake3        --kv-event-log-size 0
+   lmcache server --hash-algorithm blake3
 
 HTTP Frontend
 -------------
@@ -1514,10 +1513,9 @@ unchanged.
   profile is absent. A future profile sender must compare the returned value.
 
 There is no handshake or fallback. Profiles live until unregister, reap or
-shutdown. A profiled STORE may now carry native block bindings for complete
-chunks. Current integrations still send none and the publisher retains its
-existing chunk-level output. Engine-side preparation and native event records
-remain later steps of
+shutdown. A profiled STORE or LOOKUP may carry native block bindings for
+complete chunks, and the event channel announces those chunks with them. Engine-side
+preparation is a separate step of
 `issue #5932 <https://github.com/LMCache/LMCache/issues/5932>`_.
 
 Anonymous Usage Statistics

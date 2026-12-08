@@ -319,7 +319,7 @@ class ContextEntry:
             Latched only by PING, never by traffic.
         event_backend: Cached event backend selected for this context's device.
         event_profile: Native identity contract retained until unregister, reap
-            or shutdown. None retains current event behavior.
+            or shutdown. None announces no chunks.
         worker_set_id: ID shared by workers that can be unregistered together.
         shard_geometry: Non-default shard geometry in kernel group order.
     """
@@ -778,7 +778,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 (already decoded by the request transport).
             event_profile: Optional native identity contract. All active
                 registrations for the same model/world must agree, including
-                whether a profile is present. This does not change event output.
+                whether a profile is present. Only bound chunks are announced.
             chunk_size: Effective logical tokens per LMCache chunk, or
                 ``None`` to use the server default.
             worker_set_id: Optional opaque lifecycle ID for external set cleanup.
@@ -1828,7 +1828,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         ObjectKey chunk hash, token position, and the preceding chunk's hash
         (``None`` for a sequence's first chunk). Must be called at store
         submission, before the write-finished events reach the bus, so the
-        cache-event subscribers can stamp them onto the STORE entries. A
+        coordinator reporting can stamp them onto the STORE entries. A
         store that later fails leaves only unused cache entries.
 
         Args:

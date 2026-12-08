@@ -27,6 +27,7 @@ from lmcache.integration.vllm.mp_server_launcher import (
 from lmcache.integration.vllm.utils import vllm_layout_hints
 from lmcache.v1.client.heartbeat import HeartbeatThread, send_ping
 from lmcache.v1.client.kv_event_subscriber import (
+    KVEventLedger,
     KVEventStreamClosed,
     MPKVEventSubscriber,
 )
@@ -37,15 +38,12 @@ from lmcache.v1.client.worker_transfer import (
     create_transfer_context,
 )
 from lmcache.v1.common.custom_types import (
-    KV_EVENT_KIND_REMOVED,
-    KV_EVENT_KIND_STORED,
     BlockAllocationRecord,
     EngineType,
     EventBinding,
     IPCCacheServerKey,
     KVEventBatch,
     KVEventProfile,
-    KVEventRecord,
     RequestSnapshot,
     RequestSnapshotEntry,
 )
@@ -58,8 +56,6 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import num_packed_tokens
 from lmcache.v1.common.utils import (
     CacheEvent,
-    CacheRemoveEvent,
-    CacheStoreEvent,
     LayoutHints,
     _lmcache_nvtx_annotate,
 )
@@ -618,7 +614,7 @@ class LMCacheMPSchedulerAdapter:
         heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL,
         extra_config: dict[str, Any] | None = None,
         required_chunk_alignment: int | None = None,
-        enable_kv_events: bool = False,
+        event_profile: KVEventProfile | None = None,
     ):
         """
         Args:
@@ -641,7 +637,9 @@ class LMCacheMPSchedulerAdapter:
                 provided, it overrides ``mq_timeout`` / ``heartbeat_interval``.
             required_chunk_alignment: Optional model-derived chunk alignment
                 used to resolve the client effective chunk size.
-            enable_kv_events: Subscribe to CPU events on every backing server.
+            event_profile: Native identity contract of the engine's KV events.
+                Subscribes to its CPU events on every backing server; None
+                disables them.
         """
         (
             vllm_block_size,
@@ -742,18 +740,18 @@ class LMCacheMPSchedulerAdapter:
         self._expected_worker_count = parallel_strategy.vllm_world_size
         self._store_request_pending_counts: dict[str, int] = {}
 
-        self._kv_events_enabled = enable_kv_events
+        self._kv_events_enabled = event_profile is not None
         # Keep the UUID identity in the existing signed-int64 RPC field.
         self.instance_id: int | None = (
-            uuid.uuid4().int & ((1 << 63) - 1) if enable_kv_events else None
+            uuid.uuid4().int & ((1 << 63) - 1) if event_profile is not None else None
         )
         self._kv_events: list[CacheEvent] = []
         self._kv_event_lock = threading.RLock()
         self._kv_event_subscriptions: dict[str, MPKVEventSubscriber] = {}
         self._kv_event_incarnations: dict[str, int | None] = {}
-        # Each server invalidates only the CPU hashes it announced.
-        self._announced_kv_hashes: dict[str, set[bytes]] = {}
-        if enable_kv_events:
+        # Each server invalidates only the CPU blocks it announced.
+        self._kv_event_ledgers: dict[str, KVEventLedger] = {}
+        if event_profile is not None:
             labels = (model_name, self.instance_id)
             self._kv_events_buffered = _KV_EVENTS_BUFFERED.labels(*labels)
             self._kv_events_generated = _KV_EVENTS_GENERATED.labels(*labels)
@@ -767,11 +765,13 @@ class LMCacheMPSchedulerAdapter:
             assert self.instance_id is not None
             for url, client in self.req_clients.items():
                 self._kv_event_incarnations[url] = None
-                self._announced_kv_hashes[url] = set()
+                self._kv_event_ledgers[url] = KVEventLedger()
                 self._kv_event_subscriptions[url] = MPKVEventSubscriber(
                     client,
                     self.instance_id,
                     self.model_name,
+                    self.world_size,
+                    event_profile,
                     partial(self._drain_kv_event_updates, url),
                 )
             self._ensure_heartbeat_started()
@@ -1223,56 +1223,13 @@ class LMCacheMPSchedulerAdapter:
         elif result.lost:
             self._resync_kv_events(server_url, "events_lost")
         for record in result.events:
-            self._apply_kv_event_record(server_url, record)
-
-    def _apply_kv_event_record(self, server_url: str, record: KVEventRecord) -> None:
-        """Publish CPU changes once, removing only previously announced hashes."""
-        if record.medium != "CPU":
-            return
-        announced = self._announced_kv_hashes[server_url]
-        if record.kind == KV_EVENT_KIND_REMOVED:
-            hashes = [h for h in record.block_hashes if h in announced]
-            if not hashes:
-                return
-            announced.difference_update(hashes)
-            self._buffer_kv_events(
-                [CacheRemoveEvent(block_hashes=list(hashes), medium=record.medium)]
-            )
-        elif record.kind == KV_EVENT_KIND_STORED:
-            hashes = [h for h in record.block_hashes if h not in announced]
-            if not hashes or not record.token_ids:
-                return
-            announced.update(hashes)
-            self._buffer_kv_events(
-                [
-                    CacheStoreEvent(
-                        block_hashes=list(hashes),
-                        parent_block_hash=record.parent_block_hash,
-                        token_ids=list(record.token_ids),
-                        block_size=self.lmcache_tokens_per_chunk,
-                        lora_id=None,
-                        medium=record.medium,
-                        lora_name=None,
-                    )
-                ]
-            )
-        else:
-            logger.warning("Ignoring KV event record of unknown kind %r", record.kind)
+            self._buffer_kv_events(self._kv_event_ledgers[server_url].apply(record))
 
     def _resync_kv_events(self, server_url: str, reason: str) -> None:
         """Withdraw announced CPU placements after loss, restart, or stream failure."""
         self._kv_event_resyncs[reason].inc()
         logger.warning("Resynchronizing CPU KV events after %s", reason)
-        if self._announced_kv_hashes[server_url]:
-            self._buffer_kv_events(
-                [
-                    CacheRemoveEvent(
-                        block_hashes=sorted(self._announced_kv_hashes[server_url]),
-                        medium="CPU",
-                    )
-                ]
-            )
-            self._announced_kv_hashes[server_url].clear()
+        self._buffer_kv_events(self._kv_event_ledgers[server_url].reset())
 
     def _create_key(
         self,

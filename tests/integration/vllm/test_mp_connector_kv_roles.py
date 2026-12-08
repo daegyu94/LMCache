@@ -67,7 +67,11 @@ def _config(transfer_config: KVTransferConfig) -> VllmConfig:
             parallel_config=SimpleNamespace(
                 world_size=1, rank=0, tensor_parallel_size=1, pipeline_parallel_size=1
             ),
-            cache_config=SimpleNamespace(block_size=4, enable_prefix_caching=True),
+            cache_config=SimpleNamespace(
+                block_size=4,
+                enable_prefix_caching=True,
+                prefix_caching_hash_algo="sha256",
+            ),
             scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
             kv_transfer_config=transfer_config,
         ),

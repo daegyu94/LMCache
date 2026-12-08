@@ -272,15 +272,19 @@ boundary.
 The CPU/L1 channel reuses the event bus and the existing vLLM publisher:
 
 ```text
-MP_TOKENS + L1 write/eviction -> KVEventModule's bounded log
-    -> subscribe_kv_events(instance, model, cursor, limit)
+STORE/LOOKUP EventBinding + L1 write/eviction -> KVEventModule's bounded log
+    -> subscribe_kv_events(instance, model, cursor, limit, world_size, profile)
     -> server stream -> MP scheduler buffer -> vLLM -> router
 ```
 
 The scheduler subscribes once per configured server. Completed server writes are the store source;
-a successful store request can skip chunks it could not reserve. Stores
-require known tokens and parent hashes. Unknown bindings are counted and
-skipped, and the binding cache is bounded.
+a successful store request can skip chunks it could not reserve. Each record
+carries the chunk's `EventBinding` and a Stored also its packed tokens; a chunk
+without a binding is counted and not announced. The server fails a subscription
+with `INVALID_ARGUMENT` if the scope's workers registered another profile.
+
+The record format changed incompatibly and has no fallback: upgrade the server
+and the engine integration together, or expect no CPU events until both match.
 
 Batches carry an incarnation, cursor, loss flag and ordered records.
 Restart, lost records or disconnect withdraw announced CPU placements.
@@ -295,7 +299,7 @@ overruns their cursor, they receive a loss marker.
 Stream readers do not occupy the ordinary request executor. Cancellation,
 server shutdown and the existing worker reaper release subscriptions.
 
-`modules/kv_events.py` owns the log, token bindings, subscriptions and status.
+`modules/kv_events.py` owns the log, native bindings, subscriptions and status.
 It uses the existing `InstanceLivenessTarget` hooks for PING refresh and cleanup;
 `ManagementModule` retains the shared reaper. Subscription expiry only closes
 that stream; it does not reap the worker's cache registrations.
@@ -307,7 +311,7 @@ construction when events are enabled. Idle publication also requires vLLM to
 drain its connector while idle; moving reception alone does not provide it.
 
 The server advertises `kv_event_stream`. Enable the event
-bus and vLLM KV events, and match hash algorithms and chunk sizes. The scheduler
+bus and vLLM KV events. The scheduler
 subscribes automatically when vLLM events are enabled. See
 `docs/source/mp/configuration.rst` for the server's log-size/disable control.
 L2 events, access events and salted hash interoperability are outside scope.

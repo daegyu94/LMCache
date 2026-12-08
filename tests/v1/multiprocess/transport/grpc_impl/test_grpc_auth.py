@@ -11,7 +11,7 @@ import pytest
 
 # First Party
 from lmcache.v1.client.transport.grpc_impl import create_request_client
-from lmcache.v1.common.custom_types import KVEventBatch
+from lmcache.v1.common.custom_types import KVEventBatch, KVEventProfile
 from lmcache.v1.common.security.api_key import APIKeyVerifier
 from lmcache.v1.multiprocess.request_handler import request_handler
 from lmcache.v1.multiprocess.transport.grpc_impl.aio_server import (
@@ -29,6 +29,8 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_base import (
 from lmcache.v1.transport.errors import MPRequestError
 from lmcache.v1.transport.futures import MessagingStream
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
+
+PROFILE = KVEventProfile("native-v1", 1)
 
 
 @dataclass
@@ -48,9 +50,15 @@ class _AuthenticationTestModule:
 
     @request_handler()
     def subscribe_kv_events(
-        self, instance_id: int, model_name: str, cursor: int, max_events: int
+        self,
+        instance_id: int,
+        model_name: str,
+        cursor: int,
+        max_events: int,
+        world_size: int,
+        profile: KVEventProfile,
     ) -> MessagingStream[KVEventBatch]:
-        del instance_id, model_name, cursor, max_events
+        del instance_id, model_name, cursor, max_events, world_size, profile
         self._calls.streaming += 1
         sent = False
 
@@ -117,7 +125,7 @@ def test_grpc_authentication_accepts_unary_and_streaming_requests(
     )
     try:
         assert client.noop().result(timeout=3) == "ok"
-        stream = client.subscribe_kv_events(1, "model", 0, 1)
+        stream = client.subscribe_kv_events(1, "model", 0, 1, 1, PROFILE)
         assert next(stream).enabled is False
         stream.close()
         assert calls == _Calls(unary=1, streaming=1)
@@ -141,7 +149,7 @@ def test_grpc_authentication_rejects_before_dispatch(
             client.noop().result(timeout=3)
         _assert_request_unauthenticated(unary_error.value)
 
-        stream = client.subscribe_kv_events(1, "model", 0, 1)
+        stream = client.subscribe_kv_events(1, "model", 0, 1, 1, PROFILE)
         with pytest.raises(MPRequestError) as stream_error:
             next(stream)
         _assert_request_unauthenticated(stream_error.value)

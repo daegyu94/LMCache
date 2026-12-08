@@ -4,11 +4,21 @@
 # Standard
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import groupby
 import threading
 
 # First Party
-from lmcache.v1.common.custom_types import KVEventBatch
+from lmcache.v1.common.custom_types import (
+    KV_EVENT_KIND_REMOVED,
+    KV_EVENT_MEDIUM_CPU,
+    EventBinding,
+    KVEventBatch,
+    KVEventProfile,
+    KVEventRecord,
+)
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
+from lmcache.v1.common.utils import CacheEvent, CacheRemoveEvent, CacheStoreEvent
 from lmcache.v1.transport.futures import MessagingStream
 from lmcache.v1.transport.request_client import RequestClient
 
@@ -29,6 +39,91 @@ class KVEventStreamClosed:
     error: str | None = None
 
 
+class KVEventLedger:
+    """Turn one server's chunk records into engine-block placements.
+
+    Chunks that share a prefix and differ later inside one LMCache chunk also
+    share their leading engine blocks. Routers index single blocks, so a block
+    is announced with its first chunk and withdrawn with its last. The caller
+    serializes all calls.
+    """
+
+    def __init__(self) -> None:
+        self._chunks: set[EventBinding] = set()
+        # Number of announced chunks that contain each block.
+        self._blocks: dict[bytes | int, int] = {}
+
+    def apply(self, record: KVEventRecord) -> list[CacheEvent]:
+        """Apply one chunk record.
+
+        Args:
+            record: Stored or removed record of the subscribed profile.
+
+        Returns:
+            One store event per run of newly placed blocks, each with its own
+            tokens and parent, or one removal of the blocks no other chunk
+            holds. Empty for a replayed store, an unknown removal, or a change
+            that other chunks fully cover.
+        """
+        binding = record.binding
+        hashes = binding.block_hashes
+        if record.kind == KV_EVENT_KIND_REMOVED:
+            if binding not in self._chunks:
+                return []
+            self._chunks.remove(binding)
+            gone: list[int | bytes] = []
+            for block in hashes:
+                self._blocks[block] -= 1
+                if not self._blocks[block]:
+                    del self._blocks[block]
+                    gone.append(block)
+            return [CacheRemoveEvent(gone, record.medium)] if gone else []
+        if binding in self._chunks:
+            return []
+        self._chunks.add(binding)
+        new = [i for i, block in enumerate(hashes) if block not in self._blocks]
+        for block in hashes:
+            self._blocks[block] = self._blocks.get(block, 0) + 1
+        size = binding.profile.block_size
+        events: list[CacheEvent] = []
+        # Consecutive indexes keep a constant distance to their position.
+        for _, run in groupby(enumerate(new), lambda item: item[1] - item[0]):
+            indexes = [index for _, index in run]
+            first, end = indexes[0], indexes[-1] + 1
+            stride = size * TOKEN_STRIDE
+            events.append(
+                CacheStoreEvent(
+                    block_hashes=list(hashes[first:end]),
+                    parent_block_hash=(
+                        hashes[first - 1] if first else binding.parent_block_hash
+                    ),
+                    token_ids=unpack_token_ids(
+                        record.token_bytes[first * stride : end * stride]
+                    ),
+                    block_size=size,
+                    lora_id=None,
+                    medium=record.medium,
+                    lora_name=None,
+                )
+            )
+        return events
+
+    def reset(self) -> list[CacheEvent]:
+        """Forget every chunk after a restart, event loss or disconnect.
+
+        Returns:
+            One removal of all announced blocks, or an empty list.
+        """
+        events: list[CacheEvent] = (
+            [CacheRemoveEvent(list(self._blocks), KV_EVENT_MEDIUM_CPU)]
+            if self._blocks
+            else []
+        )
+        self._chunks.clear()
+        self._blocks.clear()
+        return events
+
+
 class MPKVEventSubscriber:
     """Borrow a request client and own one event stream and receiver thread.
 
@@ -41,6 +136,10 @@ class MPKVEventSubscriber:
         req_client: Borrowed client, kept alive until after ``close`` returns.
         instance_id: Owner's identity used for subscription liveness.
         model_name: Model namespace used to filter the server's event log.
+        world_size: KV world size the engine's workers register with.
+        profile: Native identity contract the engine's workers register. A
+            server whose registration differs rejects the subscription, which
+            is a terminal failure.
         on_update: Receiver-thread callback invoked outside the subscriber lock.
             It must drain updates before returning and must not call ``close``.
             Stream-closure updates must be handled without raising.
@@ -52,11 +151,15 @@ class MPKVEventSubscriber:
         req_client: RequestClient,
         instance_id: int,
         model_name: str,
+        world_size: int,
+        profile: KVEventProfile,
         on_update: Callable[["MPKVEventSubscriber"], None],
     ) -> None:
         self._client = req_client
         self._instance_id = instance_id
         self._model_name = model_name
+        self._world_size = world_size
+        self._profile = profile
         self._on_update = on_update
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -119,7 +222,12 @@ class MPKVEventSubscriber:
             stream = None
             try:
                 stream = self._client.subscribe_kv_events(
-                    self._instance_id, self._model_name, 0, _BATCH_SIZE
+                    self._instance_id,
+                    self._model_name,
+                    0,
+                    _BATCH_SIZE,
+                    self._world_size,
+                    self._profile,
                 )
                 with self._lock:
                     if self._stop.is_set():

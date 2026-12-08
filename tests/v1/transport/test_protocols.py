@@ -2,7 +2,7 @@
 """Tests for descriptor-driven multiprocess RPC discovery."""
 
 # First Party
-from lmcache.v1.common.custom_types import KVEventBatch
+from lmcache.v1.common.custom_types import KVEventBatch, KVEventProfile
 from lmcache.v1.transport.grpc.descriptors import (
     client_method_name,
     iter_methods,
@@ -38,7 +38,7 @@ def test_rpc_types_come_from_request_client_annotations() -> None:
     assert clear.response_type is type(None)
 
     stream = get_rpc_spec("subscribe_kv_events")
-    assert stream.payload_types == (int, str, int, int)
+    assert stream.payload_types == (int, str, int, int, int, KVEventProfile)
     assert stream.response_type is KVEventBatch
     assert stream.streaming
 

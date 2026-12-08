@@ -50,7 +50,6 @@ except ImportError:
 
 # Third Party
 from vllm.v1.attention.backend import AttentionMetadata
-from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
@@ -226,13 +225,6 @@ def _worker_extra_config(vllm_config: "VllmConfig") -> dict[str, Any]:
         )
     )
     return {**extra_config, _USE_VMM_API_KEY: use_vmm_api}
-
-
-def _convert_kv_event_hash(block_hash: bytes | int | None) -> bytes | int | None:
-    """Convert LMCache event hashes to vLLM's configured external format."""
-    if isinstance(block_hash, bytes):
-        return maybe_convert_block_hash(BlockHash(block_hash))
-    return block_hash
 
 
 # Helper functions
@@ -947,7 +939,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 parallel_strategy=parallel_strategy,
                 extra_config=vllm_config.kv_transfer_config.kv_connector_extra_config,
                 required_chunk_alignment=scheduler_block_size,
-                enable_kv_events=self._enable_kv_events,
+                event_profile=self._event_profile,
             )
             self.request_trackers: dict[str, LMCacheMPRequestTracker] = {}
             # Scheduler-thread-only references, removed on finish or shutdown.
@@ -2051,18 +2043,15 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         events = self.scheduler_adapter.get_kv_events()
         blocks: list[KVCacheEvent] = []
         for event in events:
-            block_hashes = [
-                _convert_kv_event_hash(block_hash) for block_hash in event.block_hashes
-            ]
             if isinstance(event, CacheRemoveEvent):
                 blocks.append(
-                    BlockRemoved(block_hashes=block_hashes, medium=event.medium)
+                    BlockRemoved(block_hashes=event.block_hashes, medium=event.medium)
                 )
                 continue
             blocks.append(
                 BlockStored(
-                    block_hashes=block_hashes,
-                    parent_block_hash=_convert_kv_event_hash(event.parent_block_hash),
+                    block_hashes=event.block_hashes,
+                    parent_block_hash=event.parent_block_hash,
                     token_ids=event.token_ids,
                     lora_id=event.lora_id,
                     block_size=event.block_size,

@@ -227,7 +227,7 @@ def test_lock_release_resolves_hash_keys_like_token_keys(hit_chunks: int) -> Non
 
 @pytest.mark.parametrize("bindings_needed", [False, True])
 def test_hash_keys_fail_while_cache_events_need_tokens(bindings_needed: bool) -> None:
-    """KV-event/coordinator reporting needs token ids, so hash keys fail."""
+    """Coordinator reporting needs token ids, so hash keys fail."""
     ctx = MagicMock()
     ctx.event_bus.has_subscribers.side_effect = lambda event_type: (
         bindings_needed and event_type == EventType.MP_TOKENS

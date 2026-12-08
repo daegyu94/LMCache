@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 import gc
 import threading
 import time
+import uuid
 import weakref
 
 # Third Party
@@ -25,7 +26,14 @@ import torch
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.attn_window import AttnWindowDesc
+from lmcache.v1.common.custom_types import (
+    EventBinding,
+    IPCCacheServerKey,
+    KVEventBatch,
+    KVEventProfile,
+)
 from lmcache.v1.common.periodic_thread import PeriodicThreadRegistry
+from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
@@ -56,8 +64,11 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
 )
 from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
-from lmcache.v1.transport.errors import MPRequestError
+from lmcache.v1.transport.errors import InvalidRequestError, MPRequestError
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
+
+PROFILE = KVEventProfile("native-v1", 2)
+CHUNK_TOKENS = 4
 
 
 @pytest.mark.parametrize("mode", ["lmcache_driven", "engine_driven", "auto"])
@@ -110,8 +121,7 @@ def _event_module(
 
 
 def _publish_kv(bus: EventBus, event_type: EventType, **metadata: Any) -> None:
-    if event_type != EventType.MP_TOKENS:
-        metadata.setdefault("l1_tag", "_default")
+    metadata.setdefault("l1_tag", "_default")
     bus.publish(Event(event_type, metadata=metadata))
     bus.stop()  # Public shutdown flushes queued callbacks synchronously.
 
@@ -126,16 +136,45 @@ def _event_key(
     )
 
 
-def _bind_kv(bus: EventBus, keys: list[ObjectKey]) -> None:
-    hashes = [key.chunk_hash for key in keys]
-    _publish_kv(
-        bus,
-        EventType.MP_TOKENS,
-        chunk_hashes=hashes,
-        token_chunks=[[i] for i in range(len(keys))],
-        token_offsets=list(range(len(keys))),
-        parent_hashes=[None] + hashes[:-1],
+def _native_hashes(key: ObjectKey) -> tuple[int, int]:
+    """The two engine block hashes that the helpers below give a chunk."""
+    return 2 * key.chunk_hash[0], 2 * key.chunk_hash[0] + 1
+
+
+def _bind_kv(module: KVEventModule, keys: list[ObjectKey]) -> None:
+    """Bind ``keys`` as one prefix; the never-released STORE keeps the binding."""
+    parents = [None, *(_native_hashes(key)[-1] for key in keys[:-1])]
+    key = IPCCacheServerKey.from_token_ids(
+        keys[0].model_name,
+        ObjectKey.WorldSizeFromKVRank(keys[0].kv_rank),
+        0,
+        tuple(range(CHUNK_TOKENS * len(keys))),
+        start=0,
+        end=CHUNK_TOKENS * len(keys),
+        request_id="bind",
     )
+    bindings = tuple(
+        EventBinding(PROFILE, _native_hashes(obj), parent)
+        for obj, parent in zip(keys, parents, strict=True)
+    )
+    module.bind_store(
+        replace(key, event_bindings=bindings),
+        keys,
+        PROFILE,
+        CHUNK_TOKENS,
+        f"open-{uuid.uuid4()}",
+    )
+
+
+def _read(
+    module: KVEventModule,
+    cursor: int,
+    max_events: int = 8,
+    model: str = "model",
+    world_size: int = 1,
+) -> KVEventBatch:
+    """Read the records of the profile that ``_bind_kv`` uses."""
+    return module.read_kv_events(model, cursor, max_events, world_size, PROFILE)
 
 
 def _bare_gpu_module() -> LMCacheDrivenTransferModule:
@@ -591,31 +630,28 @@ def test_config_accepts_disabled_and_defaults() -> None:
 def test_cpu_events_preserve_tokens_parents_and_deduplicate_ranks() -> None:
     module, bus = _event_module(world_size=2)
     keys = [_event_key(1, world_size=2), _event_key(2, world_size=2)]
-    _bind_kv(bus, keys)
+    _bind_kv(module, keys)
     _publish_kv(
         bus,
         EventType.L1_WRITE_FINISHED_AND_READ_RESERVED,
         keys=[*keys, *[_event_key(i, rank=1, world_size=2) for i in (1, 2)]],
     )
-    result = module.read_kv_events("model", 0, 8)
-    assert [
-        (r.kind, r.block_hashes, r.token_ids, r.parent_block_hash)
-        for r in result.events
-    ] == [
-        ("stored", [keys[0].chunk_hash], [0], None),
-        ("stored", [keys[1].chunk_hash], [1], keys[0].chunk_hash),
+    result = _read(module, 0, world_size=2)
+    assert [(r.kind, r.binding, r.token_bytes) for r in result.events] == [
+        ("stored", EventBinding(PROFILE, (2, 3), None), pack_token_ids(range(4))),
+        ("stored", EventBinding(PROFILE, (4, 5), 3), pack_token_ids(range(4, 8))),
     ]
     _publish_kv(
         bus,
         EventType.L1_KEYS_EVICTED,
         keys=[keys[0], _event_key(1, rank=1, world_size=2)],
     )
-    removed = module.read_kv_events("model", result.next_cursor, 8)
-    assert [(r.kind, r.medium, r.block_hashes) for r in removed.events] == [
-        ("removed", "CPU", [keys[0].chunk_hash]),
+    removed = _read(module, result.next_cursor, world_size=2)
+    assert [(r.kind, r.medium, r.binding, r.token_bytes) for r in removed.events] == [
+        ("removed", "CPU", result.events[0].binding, b"")
     ]
     assert removed.incarnation == result.incarnation and not removed.lost
-    assert module.read_kv_events("model", removed.next_cursor, 8).events == []
+    assert _read(module, removed.next_cursor, world_size=2).events == []
 
 
 @pytest.mark.parametrize("groups", [1, 2])
@@ -632,39 +668,38 @@ def test_cpu_events_require_every_committed_rank_and_group(groups: int) -> None:
         for rank in range(2)
         for group in range(groups)
     ]
-    _bind_kv(bus, [keys[0]])
-    assert module.read_kv_events("model", 0, 8).events == []
+    _bind_kv(module, [keys[0]])
+    assert _read(module, 0, world_size=2).events == []
     for key in keys[:-1]:
         _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[key])
-        assert module.read_kv_events("model", 0, 8).events == []
+        assert _read(module, 0, world_size=2).events == []
     _publish_kv(bus, EventType.L1_WRITE_FINISHED_AND_READ_RESERVED, keys=[keys[-1]])
-    first = module.read_kv_events("model", 0, 8)
+    first = _read(module, 0, world_size=2)
     assert [record.kind for record in first.events] == ["stored"]
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=keys)
-    assert module.read_kv_events("model", first.next_cursor, 8).events == []
+    assert _read(module, first.next_cursor, world_size=2).events == []
 
 
 def test_cpu_events_announce_and_withdraw_tagged_chunks() -> None:
-    """Identity tags and salt survive the completeness probe and final eviction."""
+    """Identity tags survive the completeness probe and final eviction."""
     module, bus = _event_module(world_size=2)
     keys = [
         ObjectKey(
             identity=_event_key(1, rank=rank, world_size=2).identity,
-            cache_salt="tenant",
             tags={"revision": "pinned"},
         )
         for rank in range(2)
     ]
-    _bind_kv(bus, keys[:1])
+    _bind_kv(module, keys[:1])
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=keys[:1])
-    assert not module.read_kv_events("model", 0, 8).events
+    assert not _read(module, 0, world_size=2).events
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=keys[1:])
-    stored = module.read_kv_events("model", 0, 8)
+    stored = _read(module, 0, world_size=2)
     assert [r.kind for r in stored.events] == ["stored"]
     _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=keys[1:])
-    removed = module.read_kv_events("model", stored.next_cursor, 8)
-    assert [(r.kind, r.block_hashes) for r in removed.events] == [
-        ("removed", [keys[0].chunk_hash])
+    removed = _read(module, stored.next_cursor, world_size=2)
+    assert [(r.kind, r.binding.block_hashes) for r in removed.events] == [
+        ("removed", _native_hashes(keys[0]))
     ]
 
 
@@ -695,16 +730,16 @@ def test_cpu_events_require_registered_shards_of_replicated_groups(
         )
         for rank, group in required
     ]
-    _bind_kv(bus, keys[:1])
-    assert not module.read_kv_events("model", 0, 8).events
+    _bind_kv(module, keys[:1])
+    assert not _read(module, 0, world_size=world_size).events
     for key in keys[:-1]:
         _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[key])
-        assert not module.read_kv_events("model", 0, 8).events
+        assert not _read(module, 0, world_size=world_size).events
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=keys[-1:])
-    stored = module.read_kv_events("model", 0, 8)
+    stored = _read(module, 0, world_size=world_size)
     assert [r.kind for r in stored.events] == ["stored"]
     _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=keys[-1:])
-    removed = module.read_kv_events("model", stored.next_cursor, 8)
+    removed = _read(module, stored.next_cursor, world_size=world_size)
     assert [r.kind for r in removed.events] == ["removed"]
 
 
@@ -717,15 +752,16 @@ def test_cpu_events_keep_tagged_and_untagged_announcements_separate(
     plain = _event_key(1)
     tagged = ObjectKey(identity=plain.identity, tags={"revision": "pinned"})
     keys = [tagged, plain] if tagged_first else [plain, tagged]
-    _bind_kv(bus, keys[:1])
+    for key in keys:
+        _bind_kv(module, [key])
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=keys)
-    stored = module.read_kv_events("model", 0, 8)
+    stored = _read(module, 0)
     assert [r.kind for r in stored.events] == ["stored", "stored"]
     _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=[tagged])
-    removed = module.read_kv_events("model", stored.next_cursor, 8)
+    removed = _read(module, stored.next_cursor)
     assert [r.kind for r in removed.events] == ["removed"]
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[plain])
-    assert not module.read_kv_events("model", removed.next_cursor, 8).events
+    assert not _read(module, removed.next_cursor).events
 
 
 @pytest.mark.parametrize("world_size", [1, 2])
@@ -737,22 +773,22 @@ def test_cpu_events_keep_a_chunk_until_its_required_object_loses_all_copies(
     keys = [
         _event_key(1, rank=rank, world_size=world_size) for rank in range(world_size)
     ]
-    _bind_kv(bus, keys[:1])
+    _bind_kv(module, keys[:1])
     for tag in ("_default", "second"):
         _publish_kv(bus, EventType.L1_WRITE_FINISHED, l1_tag=tag, keys=keys)
-    first = module.read_kv_events("model", 0, 8)
+    first = _read(module, 0, world_size=world_size)
     assert [record.kind for record in first.events] == ["stored"]
     _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=keys)
-    assert module.read_kv_events("model", first.next_cursor, 8).events == []
+    assert _read(module, first.next_cursor, world_size=world_size).events == []
     _publish_kv(bus, EventType.L1_KEYS_EVICTED, l1_tag="second", keys=keys[:1])
-    removed = module.read_kv_events("model", first.next_cursor, 8)
+    removed = _read(module, first.next_cursor, world_size=world_size)
     assert [record.kind for record in removed.events] == ["removed"]
     _publish_kv(bus, EventType.L1_KEYS_EVICTED, l1_tag="second", keys=keys[:1])
-    assert module.read_kv_events("model", removed.next_cursor, 8).events == []
+    assert _read(module, removed.next_cursor, world_size=world_size).events == []
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=keys[:1])
     assert [
         record.kind
-        for record in module.read_kv_events("model", removed.next_cursor, 8).events
+        for record in _read(module, removed.next_cursor, world_size=world_size).events
     ] == ["stored"]
 
 
@@ -760,14 +796,16 @@ def test_cpu_events_refresh_a_committed_chunk_after_its_record_ages_out() -> Non
     """Replay loss must not permanently hide a chunk when it is stored again."""
     module, bus = _event_module(size=2)
     keys = [_event_key(i) for i in range(1, 4)]
-    _bind_kv(bus, keys)
+    _bind_kv(module, keys)
     for key in keys:
         _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[key])
-    lagging = module.read_kv_events("model", 0, 8)
+    lagging = _read(module, 0)
     assert lagging.lost
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, l1_tag="second", keys=keys[:1])
-    replay = module.read_kv_events("model", lagging.next_cursor, 8)
-    assert [record.block_hashes for record in replay.events] == [[keys[0].chunk_hash]]
+    replay = _read(module, lagging.next_cursor)
+    assert [record.binding.block_hashes for record in replay.events] == [
+        _native_hashes(keys[0])
+    ]
 
 
 def test_cpu_events_follow_real_l1_commit_and_delete(
@@ -790,7 +828,7 @@ def test_cpu_events_follow_real_l1_commit_and_delete(
     keys = [_event_key(1, rank=rank, world_size=2) for rank in range(2)]
     layout = module.context.layout_desc_registry.find("model", 2)
     assert layout is not None
-    _bind_kv(bus, keys[:1])
+    _bind_kv(module, keys[:1])
     try:
         for manager in managers:
             reserved = manager.reserve_write(keys, [False, False], layout)
@@ -800,22 +838,22 @@ def test_cpu_events_follow_real_l1_commit_and_delete(
                 assert tensor is not None
                 tensor.fill_(1)
         bus.stop()
-        assert not module.read_kv_events("model", 0, 8).events
+        assert not _read(module, 0, world_size=2).events
         managers[0].finish_write(keys[:1])
         bus.stop()
-        assert not module.read_kv_events("model", 0, 8).events
+        assert not _read(module, 0, world_size=2).events
         managers[0].finish_write(keys[1:])
         bus.stop()
-        stored = module.read_kv_events("model", 0, 8)
+        stored = _read(module, 0, world_size=2)
         assert [r.kind for r in stored.events] == ["stored"]
         managers[1].finish_write(keys)
         managers[0].delete(keys)
         bus.stop()
-        assert not module.read_kv_events("model", stored.next_cursor, 8).events
+        assert not _read(module, stored.next_cursor, world_size=2).events
         managers[1].delete(keys[:1])
         bus.stop()
         assert [
-            r.kind for r in module.read_kv_events("model", stored.next_cursor, 8).events
+            r.kind for r in _read(module, stored.next_cursor, world_size=2).events
         ] == ["removed"]
     finally:
         for manager in managers:
@@ -828,24 +866,24 @@ def test_event_log_pages_filters_models_and_reports_overflow() -> None:
     module, bus = _event_module(size=3)
     for index, model in enumerate(("model", "other", "model")):
         key = _event_key(index, model)
-        _bind_kv(bus, [key])
+        _bind_kv(module, [key])
         _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[key])
-    first = module.read_kv_events("model", 0, 1)
+    first = _read(module, 0, 1)
     assert [r.seq for r in first.events] == [1] and first.next_cursor == 1
-    second = module.read_kv_events("model", first.next_cursor, 1)
+    second = _read(module, first.next_cursor, 1)
     assert [r.seq for r in second.events] == [3] and second.next_cursor == 3
     assert not second.lost
     _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=[_event_key(0)])
-    assert module.read_kv_events("model", 0, 8).lost
-    assert not module.read_kv_events("model", 1, 8).lost
-    stale = module.read_kv_events("model", 99, 8)
+    assert _read(module, 0).lost
+    assert not _read(module, 1).lost
+    stale = _read(module, 99)
     assert stale.lost and stale.next_cursor == 4 and stale.events == []
 
 
 def test_bus_loss_is_visible_without_later_bus_traffic() -> None:
     module, bus = _event_module(bus=EventBus(EventBusConfig(max_queue_size=1)))
     key = _event_key(1)
-    _bind_kv(bus, [key])
+    _bind_kv(module, [key])
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[key])
     event = Event(
         EventType.L1_KEYS_EVICTED, metadata={"l1_tag": "_default", "keys": [key]}
@@ -853,9 +891,9 @@ def test_bus_loss_is_visible_without_later_bus_traffic() -> None:
     bus.publish(event)
     bus.publish(event)
     bus.stop()
-    result = module.read_kv_events("model", 0, 8)
+    result = _read(module, 0)
     assert result.lost and result.events == [] and result.next_cursor == 2
-    assert not module.read_kv_events("model", result.next_cursor, 8).lost
+    assert not _read(module, result.next_cursor).lost
     assert module.report_status()["kv_events"]["lost_markers"] == 1
     bus.stop()
 
@@ -867,7 +905,7 @@ def test_bus_loss_discards_queued_commits_and_requires_all_ranks_again() -> None
         world_size=2,
     )
     keys = [_event_key(1, rank=rank, world_size=2) for rank in range(2)]
-    _bind_kv(bus, keys[:1])
+    _bind_kv(module, keys[:1])
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=keys)
     bus.publish(
         Event(
@@ -881,14 +919,15 @@ def test_bus_loss_discards_queued_commits_and_requires_all_ranks_again() -> None
         )
     )
     bus.stop()
-    lost = module.read_kv_events("model", 0, 8)
+    lost = _read(module, 0, world_size=2)
     assert lost.lost and not lost.events
+    _bind_kv(module, keys[:1])
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=keys[1:])
-    assert not module.read_kv_events("model", lost.next_cursor, 8).events
+    assert not _read(module, lost.next_cursor, world_size=2).events
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=keys[:1])
-    assert [
-        r.kind for r in module.read_kv_events("model", lost.next_cursor, 8).events
-    ] == ["stored"]
+    assert [r.kind for r in _read(module, lost.next_cursor, world_size=2).events] == [
+        "stored"
+    ]
 
 
 def test_bus_loss_during_notification_cannot_replay_an_evicted_completion() -> None:
@@ -912,17 +951,16 @@ def test_bus_loss_during_notification_cannot_replay_an_evicted_completion() -> N
 
     bus.subscribe_drops(refill_during_loss)
     module, _ = _event_module(bus=bus)
-    _bind_kv(bus, [key])
+    _bind_kv(module, [key])
     bus.publish(write)
     bus.publish(eviction)
     bus.stop()
     bus.stop()
-    lost = module.read_kv_events("model", 0, 8)
+    lost = _read(module, 0)
     assert lost.lost and lost.events == []
+    _bind_kv(module, [key])
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[key])
-    assert [
-        r.kind for r in module.read_kv_events("model", lost.next_cursor, 8).events
-    ] == ["stored"]
+    assert [r.kind for r in _read(module, lost.next_cursor).events] == ["stored"]
 
 
 @pytest.mark.parametrize("other", ["model", "salt", "world", "tags"])
@@ -936,11 +974,11 @@ def test_cpu_events_do_not_combine_objects_from_other_namespaces(other: str) -> 
         "world": _event_key(1, rank=1, world_size=4),
         "tags": ObjectKey(identity=second.identity, tags={"revision": "other"}),
     }[other]
-    _bind_kv(bus, [first])
+    _bind_kv(module, [first])
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[first, foreign])
-    assert not module.read_kv_events("model", 0, 8).events
+    assert not _read(module, 0, world_size=2).events
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[second])
-    assert [r.kind for r in module.read_kv_events("model", 0, 8).events] == ["stored"]
+    assert [r.kind for r in _read(module, 0, world_size=2).events] == ["stored"]
 
 
 @pytest.mark.parametrize("groups", [None, {}])
@@ -961,9 +999,9 @@ def test_cpu_events_require_registered_nonempty_geometry(
             group_layout_descs=groups,
         )
     key = _event_key(1)
-    _bind_kv(bus, [key])
+    _bind_kv(module, [key])
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[key])
-    assert not module.read_kv_events("model", 0, 8).events
+    assert not _read(module, 0).events
 
 
 @pytest.mark.parametrize("reregister", [False, True], ids=["reaped", "replaced"])
@@ -974,9 +1012,9 @@ def test_cpu_events_withdraw_all_chunks_during_registration_change(
     module, bus = _event_module(size=8, groups=2)
     group0 = [_event_key(1), _event_key(2)]
     group1 = [ObjectKey(identity=key.identity, object_group_id=1) for key in group0]
-    _bind_kv(bus, group0)
+    _bind_kv(module, group0)
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=group0 + group1)
-    stored = module.read_kv_events("model", 0, 8)
+    stored = _read(module, 0)
     assert [r.kind for r in stored.events] == ["stored", "stored"]
     registry = module.context.layout_desc_registry
     read_geometry = registry.find_group_shard_geometry
@@ -1006,9 +1044,9 @@ def test_cpu_events_withdraw_all_chunks_during_registration_change(
     _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=keys)
     geometry = read_geometry("model", 1)
     assert (geometry[0] if geometry is not None else ()) == ((0,) if reregister else ())
-    removed = module.read_kv_events("model", stored.next_cursor, 8)
-    assert [(r.kind, r.block_hashes) for r in removed.events] == [
-        ("removed", [key.chunk_hash]) for key in keys
+    removed = _read(module, stored.next_cursor)
+    assert [(r.kind, r.binding.block_hashes) for r in removed.events] == [
+        ("removed", _native_hashes(key)) for key in keys
     ]
 
 
@@ -1029,13 +1067,10 @@ def test_event_channel_enabled_and_disabled_state(
         EventBus(EventBusConfig(enabled=bus_enabled)),
     )
     enabled = bus_enabled and size > 0
-    result = module.read_kv_events("model", 0, 8)
+    result = _read(module, 0)
     assert result.enabled == enabled and result.events == []
     assert module.enabled == enabled
-    assert (
-        _event_module()[0].read_kv_events("model", 0, 8).incarnation
-        != result.incarnation
-    )
+    assert _read(_event_module()[0], 0).incarnation != result.incarnation
 
 
 def test_event_log_validates_arguments() -> None:
@@ -1044,22 +1079,39 @@ def test_event_log_validates_arguments() -> None:
     module, _ = _event_module()
     for cursor, size in ((-1, 1), (0, 0)):
         with pytest.raises(ValueError, match="cursor|max_events"):
-            module.read_kv_events("model", cursor, size)
+            _read(module, cursor, size)
 
 
-def test_unknown_and_expired_token_bindings_skip_stores(monkeypatch) -> None:
-    monkeypatch.setattr(
-        "lmcache.v1.multiprocess.modules.kv_events._TOKEN_BINDING_CACHE_SIZE",
-        4,
-    )
+def test_unbound_chunks_are_announced_when_a_binding_arrives() -> None:
+    """Residency and the binding join in either order; unbound writes are counted."""
     module, bus = _event_module()
-    keys = [_event_key(i) for i in range(5)]
-    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[keys[0]])
-    _bind_kv(bus, keys)
-    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[keys[0], keys[-1]])
-    result = module.read_kv_events("model", 0, 8)
-    assert [r.block_hashes for r in result.events] == [[keys[-1].chunk_hash]]
-    assert module.report_status()["kv_events"]["unbound_stores"] == 2
+    key = _event_key(1)
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[key])
+    assert _read(module, 0).events == []
+    assert module.report_status()["kv_events"]["unbound_stores"] == 1
+    _bind_kv(module, [key])
+    assert [(r.kind, r.binding.block_hashes) for r in _read(module, 0).events] == [
+        ("stored", _native_hashes(key))
+    ]
+
+
+def test_subscription_rejects_another_profile_and_filters_by_scope() -> None:
+    """A mismatch fails at open; an unregistered scope waits for its workers."""
+    module, bus = _event_module()
+    profiles: dict[int, KVEventProfile] = {1: PROFILE}
+    module.find_event_profile = lambda model, world: profiles.get(world)
+    other = KVEventProfile("native-v2", 2)
+    with pytest.raises(InvalidRequestError, match="profile does not match"):
+        module.subscribe_kv_events(1, "model", 0, 8, 1, other)
+    with pytest.raises(InvalidRequestError, match="world_size"):
+        module.subscribe_kv_events(1, "model", 0, 8, 0, PROFILE)
+    module.subscribe_kv_events(1, "model", 0, 8, 2, other).close()
+    key = _event_key(1)
+    _bind_kv(module, [key])
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[key])
+    assert len(_read(module, 0).events) == 1
+    assert _read(module, 0, world_size=2).events == []
+    assert module.read_kv_events("model", 0, 8, 1, other).events == []
 
 
 @pytest.mark.parametrize(
@@ -1095,9 +1147,18 @@ def test_event_subscription_pushes_without_polling_and_keeps_requests_live(
     streams = []
     pool = ThreadPoolExecutor(max_workers=3)
     try:
+        # A mismatched profile fails at stream open with a typed error.
+        module.find_event_profile = lambda model, world: PROFILE
+        rejected = client.subscribe_kv_events(
+            9, "model", 0, 8, 1, KVEventProfile("native-v2", 2)
+        )
+        with pytest.raises(MPRequestError) as error:
+            next(rejected)
+        assert error.value.code == "INVALID_ARGUMENT"
+        rejected.close()
         # More idle streams than unary workers must not starve ping/lookup.
         for instance_id in range(3):
-            stream = client.subscribe_kv_events(instance_id, "model", 0, 8)
+            stream = client.subscribe_kv_events(instance_id, "model", 0, 8, 1, PROFILE)
             streams.append(stream)
             assert pool.submit(next, stream).result(timeout=5).events == []
         waiting_readers = [pool.submit(next, stream) for stream in streams]
@@ -1105,12 +1166,19 @@ def test_event_subscription_pushes_without_polling_and_keeps_requests_live(
         assert all(not future.done() for future in waiting_readers)
 
         key = _event_key(1)
-        _bind_kv(bus, [key])
+        _bind_kv(module, [key])
         _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[key])
         for future in waiting_readers:
             batch = future.result(timeout=5)
-            assert [(r.kind, r.medium, r.token_ids) for r in batch.events] == [
-                ("stored", "CPU", [0])
+            assert [
+                (r.kind, r.medium, r.binding, r.token_bytes) for r in batch.events
+            ] == [
+                (
+                    "stored",
+                    "CPU",
+                    EventBinding(PROFILE, (2, 3), None),
+                    pack_token_ids(range(4)),
+                )
             ]
         waiting = pool.submit(next, streams[0])
         _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=[key])
@@ -1127,7 +1195,7 @@ def test_event_subscription_pushes_without_polling_and_keeps_requests_live(
         management = ManagementModule(module.context, liveness_targets=[module])
         server = create_request_server([management, module], config)
         server.start()
-        resumed = client.subscribe_kv_events(0, "model", 2, 8)
+        resumed = client.subscribe_kv_events(0, "model", 2, 8, 1, PROFILE)
         streams.append(resumed)
         batch = pool.submit(next, resumed).result(timeout=5)
         assert batch.incarnation != old_incarnation and batch.lost
@@ -1146,7 +1214,7 @@ def test_event_subscription_pushes_without_polling_and_keeps_requests_live(
 
 def test_subscription_wakes_for_final_dropped_event_and_close() -> None:
     module, bus = _event_module(bus=EventBus(EventBusConfig(max_queue_size=0)))
-    stream = module.subscribe_kv_events(1, "model", 0, 8)
+    stream = module.subscribe_kv_events(1, "model", 0, 8, 1, PROFILE)
     assert next(stream).events == []
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(next, stream)
@@ -1166,7 +1234,7 @@ def test_subscription_liveness_uses_management_ping_without_reaping_workers(
     monkeypatch.setattr(kv_events_mod.time, "monotonic", lambda: now)
     module, _ = _event_module(size=log_size)
     management = ManagementModule(module.context, liveness_targets=[module])
-    streams = [module.subscribe_kv_events(i, "model", 0, 8) for i in (1, 2)]
+    streams = [module.subscribe_kv_events(i, "model", 0, 8, 1, PROFILE) for i in (1, 2)]
     try:
         now = 10.0
         management.ping(1)
@@ -1194,7 +1262,7 @@ def test_management_reaper_closes_subscription_for_reaped_worker() -> None:
         worker_reap_timeout_seconds=0.4,
         worker_registration_grace_seconds=0.8,
     )
-    stream = module.subscribe_kv_events(7, "model", 0, 8)
+    stream = module.subscribe_kv_events(7, "model", 0, 8, 1, PROFILE)
     assert next(stream).events == []
     with ThreadPoolExecutor(max_workers=1) as pool:
         waiting = pool.submit(next, stream)

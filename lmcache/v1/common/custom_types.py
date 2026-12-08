@@ -561,15 +561,20 @@ KV_EVENT_MEDIUM_CPU = "CPU"
 
 @dataclass
 class KVEventRecord:
-    """Sequenced CPU cache change; stores carry one chunk's tokens and parent."""
+    """Sequenced CPU cache change of one complete LMCache chunk.
+
+    ``binding`` holds the engine's own block identities; a removal repeats the
+    ones its store announced. ``token_bytes`` holds a stored chunk's packed
+    tokens and is empty on a removal.
+    """
 
     seq: int
     kind: str
     medium: str
     model_name: str
-    block_hashes: list[bytes]
-    parent_block_hash: bytes | None
-    token_ids: list[int]
+    world_size: int
+    binding: EventBinding
+    token_bytes: bytes
 
 
 @dataclass

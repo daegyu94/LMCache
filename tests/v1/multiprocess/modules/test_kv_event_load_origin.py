@@ -129,7 +129,8 @@ class _Server:
 
     def load(self, tokens: list[int], request_id: str, start: int = 0) -> int | None:
         """LOOKUP ``tokens`` and wait for the prefetch; return the hit tokens."""
-        self.lookup.lookup(_lookup_key(tokens, request_id, start), tp_size=1)
+        make_key = _lookup_key if self.events is None else _bound_key
+        self.lookup.lookup(make_key(tokens, request_id, start), tp_size=1)
         hit = self.lookup.wait_prefetch_status(request_id, WAIT_SECONDS)
         _flush(self.bus)
         return hit
@@ -141,7 +142,7 @@ class _Server:
 
     def records(self) -> list[KVEventRecord]:
         assert self.events is not None
-        batch = self.events.read_kv_events(MODEL, 0, 256)
+        batch = self.events.read_kv_events(MODEL, 0, 256, 1, PROFILE)
         assert not batch.lost
         return batch.events
 
@@ -188,7 +189,6 @@ class _Harness:
     def server(
         self,
         prefetch_policy: str = "default",
-        kv_events: bool = True,
         shares_l2: bool = True,
     ) -> _Server:
         """Start a server with its own L1, by default on the shared L2 directory."""
@@ -205,8 +205,7 @@ class _Harness:
             hash_algorithm=HASH_ALGORITHM,
             attn_desc=AttnWindowDesc(num_chunks_in_sw=[-1]),
         )
-        events = KVEventModule(ctx, kv_event_log_size=256) if kv_events else None
-        return _Server(self.bus, ctx, LookupModule(ctx), events)
+        return _Server(self.bus, ctx, LookupModule(ctx), events=None)
 
 
 @pytest.fixture
@@ -237,27 +236,25 @@ def test_load_into_retained_l1_is_announced_without_a_local_store(
     """
     tokens = _tokens(4)
     harness.seed_l2(tokens)
-    server = harness.server()
-    hashes = _chunk_hashes(tokens)
+    server = _wired_server(harness)
+    bindings = _bindings(4)
+    packed = _lookup_key(tokens, "packed").token_bytes
+    stride = CHUNK * TOKEN_STRIDE
     start = covered_chunks * CHUNK
     loaded = range(covered_chunks, 4)
 
-    # A lookup that finds nothing binds its chunks, which is not a placement.
+    # A lookup that finds nothing offers bindings, which is not a placement.
     assert server.load(_tokens(4, first=1000), "miss") == 0
     assert server.records() == []
 
     assert server.load(tokens, "load", start=start) == len(tokens)
 
-    assert [
-        (r.kind, r.medium, r.block_hashes, r.parent_block_hash, r.token_ids)
-        for r in server.records()
-    ] == [
+    assert [(r.kind, r.medium, r.binding, r.token_bytes) for r in server.records()] == [
         (
             "stored",
             "CPU",
-            [hashes[index]],
-            hashes[index - 1] if index else None,
-            tokens[index * CHUNK : (index + 1) * CHUNK],
+            bindings[index],
+            packed[index * stride : (index + 1) * stride],
         )
         for index in loaded
     ]
@@ -271,9 +268,27 @@ def test_load_into_retained_l1_is_announced_without_a_local_store(
     keys = _object_keys(tokens)
     assert server.ctx.storage_manager.delete_l1_keys(keys) == (len(loaded), 0)
     _flush(harness.bus)
-    assert [(r.kind, r.block_hashes) for r in server.records()[len(loaded) :]] == [
-        ("removed", [hashes[index]]) for index in loaded
+    assert [(r.kind, r.binding) for r in server.records()[len(loaded) :]] == [
+        ("removed", bindings[index]) for index in loaded
     ]
+
+
+def test_l1_hit_announces_a_chunk_whose_binding_was_unknown(
+    harness: _Harness,
+) -> None:
+    """A LOOKUP that hits L1 commits nothing but still names the resident chunks."""
+    tokens = _tokens(2)
+    harness.seed_l2(tokens)
+    server = _wired_server(harness)
+    assert replace(server, events=None).load(tokens, "unbound") == len(tokens)
+    assert server.records() == []
+
+    assert server.load(tokens, "hit") == len(tokens)
+    assert [(r.kind, r.binding) for r in server.records()] == [
+        ("stored", binding) for binding in _bindings(2)
+    ]
+    assert server.load(tokens, "again") == len(tokens)
+    assert len(server.records()) == 2
 
 
 def test_temporary_prefetch_copy_is_withdrawn_when_its_reader_finishes(
@@ -282,36 +297,38 @@ def test_temporary_prefetch_copy_is_withdrawn_when_its_reader_finishes(
     """A buffer-only prefetch leaves no placement behind its temporary copy."""
     tokens = _tokens(2)
     harness.seed_l2(tokens)
-    server = harness.server(prefetch_policy="skip_l1")
-    hashes = _chunk_hashes(tokens)
+    server = _wired_server(harness, prefetch_policy="skip_l1")
 
     assert server.load(tokens, "temporary") == len(tokens)
     assert [r.kind for r in server.records()] == ["stored", "stored"]
 
     server.release(tokens, "temporary")
-    assert [(r.kind, r.block_hashes) for r in server.records()[2:]] == [
-        ("removed", [hashes[0]]),
-        ("removed", [hashes[1]]),
+    assert [(r.kind, r.binding) for r in server.records()[2:]] == [
+        ("removed", binding) for binding in _bindings(2)
     ]
 
 
 @pytest.mark.parametrize(
-    "kv_events, shares_l2", [(False, True), (True, False)], ids=["no-consumer", "no-l2"]
+    "has_consumer, shares_l2",
+    [(False, True), (True, False)],
+    ids=["no-consumer", "no-l2"],
 )
 def test_lookup_publishes_no_binding_when_it_cannot_lead_to_an_announcement(
     harness: _Harness,
     monkeypatch: pytest.MonkeyPatch,
-    kv_events: bool,
+    has_consumer: bool,
     shares_l2: bool,
 ) -> None:
     """A lookup unpacks no tokens when nothing could use the binding.
 
-    With the event channel off the lookup still loads. A server without an L2
+    Without a token consumer the lookup still loads. A server without an L2
     adapter has nothing to load, so it has nothing to bind.
     """
     tokens = _tokens(2)
     harness.seed_l2(tokens)
-    server = harness.server(kv_events=kv_events, shares_l2=shares_l2)
+    if has_consumer:
+        harness.bus.subscribe(EventType.MP_TOKENS, lambda event: None)
+    server = harness.server(shares_l2=shares_l2)
     published: list[EventType] = []
     publish = harness.bus.publish
 
@@ -341,14 +358,16 @@ def _bindings(num_chunks: int, first_chunk: int = 0) -> tuple[EventBinding, ...]
 
 
 def _wired_server(
-    harness: _Harness, profile: KVEventProfile | None = PROFILE
+    harness: _Harness,
+    profile: KVEventProfile | None = PROFILE,
+    prefetch_policy: str = "default",
 ) -> _Server:
     """A server whose KVEventModule is built and wired by ``create``.
 
     A None profile builds without the LMCache-driven transfer module, as an
     engine-driven-only server does.
     """
-    server = harness.server(kv_events=False)
+    server = harness.server(prefetch_policy)
     built: list[object] = [server.lookup]
     if profile is not None:
         transfer = MagicMock(spec=LMCacheDrivenTransferModule)

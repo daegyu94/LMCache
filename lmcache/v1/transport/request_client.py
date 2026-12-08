@@ -61,7 +61,7 @@ class RequestClient(Protocol):
     ) -> MessagingFuture[KVEventProfile | None]:
         """Register caches and return their recorded native identity profile.
 
-        ``event_profile`` is required; pass None to retain current event output.
+        ``event_profile`` is required; None announces no chunks.
         ``chunk_size`` is the effective logical chunk size; ``None`` uses the
         server default.
         The returned profile lets a caller detect an older gRPC server that
@@ -69,7 +69,7 @@ class RequestClient(Protocol):
         A rejection raises MPRequestError with code INVALID_ARGUMENT and the
         server's reason. A transport disconnect raises MPServerUnavailableError,
         and a caller wait timeout raises LMCacheTimeoutError.
-        Profiles do not activate native event output; bindings come separately.
+        Only chunks whose STORE or LOOKUP carries bindings are announced.
         """
         ...
 
@@ -313,7 +313,13 @@ class RequestClient(Protocol):
 
     @rpc_method
     def subscribe_kv_events(
-        self, instance_id: int, model_name: str, cursor: int, max_events: int
+        self,
+        instance_id: int,
+        model_name: str,
+        cursor: int,
+        max_events: int,
+        world_size: int,
+        profile: KVEventProfile,
     ) -> MessagingStream[KVEventBatch]: ...
 
     @rpc_method

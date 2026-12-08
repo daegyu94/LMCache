@@ -6,11 +6,15 @@ syntax = "proto3";
 
 package lmcache.mp;
 
+import "common.proto";
+
 message SubscribeKvEventsRequest {
   int64 instance_id = 1;
   string model_name = 2;
   int64 cursor = 3;
   int64 max_events = 4;
+  int64 world_size = 5;
+  KVEventProfile profile = 6;
 }
 
 message KVEventRecord {
@@ -18,9 +22,13 @@ message KVEventRecord {
   string kind = 2;
   string medium = 3;
   string model_name = 4;
-  repeated bytes block_hashes = 5;
-  optional bytes parent_block_hash = 6;
-  repeated int64 token_ids = 7;
+  // LMCache chunk hashes and token lists of the former chunk records.
+  reserved 5, 6, 7;
+  int64 world_size = 8;
+  // The engine's own block identities; a removal repeats the announced ones.
+  EventBinding binding = 9;
+  // Packed big-endian uint32, one word per token; empty on a removal.
+  bytes token_bytes = 10;
 }
 
 message KVEventBatch {

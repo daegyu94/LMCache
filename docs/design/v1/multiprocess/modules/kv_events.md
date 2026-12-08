@@ -21,7 +21,7 @@ For each `(model_name, world_size, cache_salt, identity_tags, chunk_hash)`:
 
 | Change | Published event |
 | --- | --- |
-| All required objects become readable and tokens are known | Stored |
+| All required objects become readable and a binding is known | Stored |
 | Duplicate write or another readable copy, with Stored still retained | None |
 | One L1 copy disappears while another holds the same object | None |
 | The final copy of any required object disappears | Removed, once |
@@ -32,57 +32,78 @@ world sizes, salts, identity tags, and object groups cannot satisfy each other's
 requirements. Completeness probes preserve the incoming key's identity, so a
 pinned revision or other `lmcache.tag.*` value does not hide a committed chunk.
 Owner entries disappear when their last copy is evicted. Announcement state
-disappears when a chunk loses readiness. The existing token cache and event log
-remain bounded by their existing limits.
+disappears when a chunk loses readiness. The LOOKUP candidate cache and the event
+log are bounded.
 
 A new commit refreshes a complete chunk whose Stored record aged out of the
 bounded replay log. This preserves re-announcement for a lagging subscriber;
 duplicate commits within the retained history remain suppressed. A truncated
 log still reports loss, and no full resident-state snapshot is provided.
 
-EventBus loss invalidates ownership and announcement state and appends a loss
-marker. Recovery reads the drop count before checking whether the queue is
+EventBus loss invalidates ownership, bindings and announcement state, empties the
+log and skips a sequence number, which every earlier cursor reads as loss. Recovery reads the drop count before checking whether the queue is
 empty. If a producer refilled the queue during loss notification, the module
 discards queued events through an observed empty boundary, including the final
 event that establishes that boundary. Any overflow after that observation has
 a newer count and triggers another reset. A surviving queued completion cannot
 reconstruct readiness across a dropped eviction. Every required object must
-subsequently report a committed copy before another Stored is emitted.
+subsequently report a committed copy, and the chunk must be bound again, before
+another Stored is emitted.
 
-## Token bindings
+## Native records
 
-A Stored record carries the chunk's tokens and parent hash, so a complete chunk
-is announced only if `MP_TOKENS` has bound its hash. Two operations publish
-that binding, each before its writes can finish:
+A record carries the chunk's `EventBinding` (registered profile, ordered engine
+block hashes, parent of the first block) and, for Stored, its packed tokens.
+The server never derives or converts an engine hash. `_sync_announcement`
+compares what a chunk last announced with its current binding and residency
+and publishes the difference, so either may arrive first:
 
-| Operation | Chunks it binds | Condition |
-| --- | --- | --- |
-| LMCache-driven STORE | the complete chunks it is about to write | always |
-| LOOKUP | the range it submits to prefetch | the load policy accepted the request and the server has an L2 adapter |
+| Change | Published |
+| --- | --- |
+| A bound chunk commits its last required object | Stored |
+| A STORE or LOOKUP binds a chunk that is already committed | Stored |
+| A committed chunk's binding is replaced (see below) | Removed(old), Stored(new) |
+| A required object's final copy disappears | Removed, with the identities its Stored announced |
 
-LOOKUP binds because its prefetch can commit chunks that this server's engine
-never stored: objects loaded from a shared L2, or from a P2P peer attached as
-an L2 adapter. Such a copy is readable in the local L1 and is announced like a
-stored one. A binding is not residency: a lookup that misses, or a load that
-completes only some of a chunk's required objects, publishes no record.
+The announcement keeps its Stored record, so a Removed repeats those identities
+even after the binding itself was collected or replaced.
 
-A temporary prefetch copy (`skip_l1`, which `--enable-p2p-write` selects) is
-announced when admitted and removed when its reader releases it.
+Bindings come from two operations, each before its writes can finish:
+
+| Operation | Chunks it binds |
+| --- | --- |
+| LMCache-driven STORE | the complete chunks it is about to write |
+| LOOKUP | the range it looks up: loaded from a shared L2 or a P2P peer, or already in L1 |
+
+A binding is not residency: a lookup that misses, or a load that completes only
+some of a chunk's required objects, publishes no record. A temporary prefetch
+copy (`skip_l1`, which `--enable-p2p-write` selects) is announced when admitted
+and removed when its reader releases it.
 
 A chunk that commits without a binding is counted in `unbound_stores` and is
-not announced. This still applies to an engine-driven STORE, a qstore plugin
-store, a P2P peer write on the receiving server, a warm prefetch
-(`POST /cache/prefetches`) and a load submitted by the CacheBlend lookup.
+not announced until a binding arrives. This applies to an engine-driven STORE,
+a qstore plugin store, a P2P peer write on the receiving server, a warm prefetch
+(`POST /cache/prefetches`), a load submitted by the CacheBlend lookup, and any
+request whose sender supplies no bindings. There is no fallback to LMCache
+chunk hashes: a router cannot match them with the engine's GPU events.
 
-This implements the residency step of [issue #5932](https://github.com/LMCache/LMCache/issues/5932).
-The wire format, chunk hashes, token bindings, subscriptions, and engine
-publication hooks remain the existing contract. Native block identities and
-idle engine publication are separate work.
-The legacy wire does not distinguish salts, identity tags, or parallel setups
-for a shared model; separate ownership scopes prevent mixed-shard completeness
-but do not solve
-router identity collisions. The supported routing profile uses one unsalted,
-uniformly tagged parallel setup per model and full-attention object groups.
+A subscription names a model, world size and profile and receives only their
+records. It is rejected with `INVALID_ARGUMENT` if the scope's live workers
+registered another profile. A scope without a registered profile is accepted,
+because after a server restart the scheduler can reconnect before its workers.
+
+Limits:
+
+- Bindings require unsalted requests. Chunks that differ only in identity tags
+  can carry equal engine hashes; the subscriber then sees one chunk, and
+  removing either withdraws it. This can hide a placement but not invent one.
+- A descriptor that a STORE retained under an earlier profile is not replaced
+  when workers re-register under another one while the chunk stays in L1.
+- Replay covers the bounded log. A live placement whose record aged out is
+  announced again only by a later commit.
+
+These are the residency and native-record steps of
+[issue #5932](https://github.com/LMCache/LMCache/issues/5932).
 
 ## Native binding lifetime
 
@@ -90,8 +111,7 @@ An LMCache-driven STORE can carry one immutable `EventBinding` per complete
 chunk. Each descriptor supplies the registered profile, ordered native block
 hashes and the first block's parent. Its token payload is the corresponding
 slice of the request's packed token bytes. Registration admits a single
-full-attention address space. The first engine sender and native event output
-are later steps in #5932.
+full-attention address space.
 
 A salted request can continue storing KV with empty bindings. A STORE that
 supplies native bindings must be unsalted. The server checks the whole batch against the worker registration and retained
@@ -103,7 +123,7 @@ only its own reference on return. A STORE with reservations keeps its reference
 until its stream-ordered host callback runs. That callback releases the binding
 after `finish_write` queues the L1 notifications, or after `abort_write` drops
 the reservations from a failed copy. A retry sees the original descriptor until
-then. Replay still uses the existing chunk records. Event loss drops
+then. Event loss drops
 pending and retained bindings together with the residency projection.
 Admission rejects supplied bindings while loss recovery is discarding queued
 events, since a release could otherwise be discarded without its reservation.
@@ -120,7 +140,9 @@ are only candidates with no reservation. They are queued on the event bus
 before the prefetch is submitted, so an L1 write or eviction queued earlier
 cannot consume them, and are kept in a bounded LRU cache. When a
 chunk commits to L1 and has no retained descriptor, its candidate becomes the
-retained descriptor and then lives like a STORE's. A candidate whose profile no
+retained descriptor and then lives like a STORE's. A chunk already in L1 takes it
+at once, because an L1 hit commits nothing; the candidate also stays cached for
+the lookup's own load if that copy is evicted first. A candidate whose profile no
 longer matches the scope's registration (the workers re-registered under
 another profile) is dropped instead. Once retained, a LOOKUP's descriptor is
 never replaced, like a STORE's: after such a re-registration it stays until

@@ -367,21 +367,21 @@ class LookupModule(DiscoverableModule):
         request, no prefetch is submitted and the job reports zero hits.
 
         Before a prefetch that could load from an L2 adapter, publishes the
-        token bindings of the looked-up chunks for cache-event subscribers.
+        token bindings of the looked-up chunks for coordinator reporting.
 
         With cache events on, ``key.event_bindings`` may carry one native
         binding per looked-up complete chunk: from ``start // chunk`` up to the
         last complete chunk of ``[0, min(end, num_tokens))``.
-        They are checked before anything else and kept for chunks the
-        prefetch commits to L1 without a retained binding.
+        They are checked before anything else and kept for chunks that are
+        in L1, or that the prefetch commits to L1, without a retained binding.
 
         Args:
             key: Cache key with request_id embedded.
             tp_size: Legacy wire field; ignored (kept for payload arity).
 
         Raises:
-            ValueError: If ``key`` carries chunk hashes while cache events
-                need token ids, or not one per complete chunk of
+            ValueError: If ``key`` carries chunk hashes while coordinator
+                reporting needs token ids, or not one per complete chunk of
                 ``[0, end)`` (see ``check_chunk_hash_key``).
             InvalidRequestError: If ``key.event_bindings`` is salted, the scope
                 has no event profile, or the bindings disagree with it or with
@@ -572,7 +572,7 @@ class LookupModule(DiscoverableModule):
 
         # The prefetch can commit chunks to L1 that this server's engine never
         # stored: copies loaded from a shared L2 or a P2P peer. Bind their
-        # tokens first, as STORE does, so the cache events can announce them.
+        # tokens first, as STORE does, so coordinator reporting can name them.
         # Without an L2 adapter nothing can be loaded.
         if (
             self._ctx.event_bus.has_subscribers(EventType.MP_TOKENS)

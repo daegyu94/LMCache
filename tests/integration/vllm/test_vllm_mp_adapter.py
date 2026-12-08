@@ -33,7 +33,9 @@ from lmcache.integration.vllm.vllm_multi_process_adapter import (
 )
 from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.custom_types import (
+    EventBinding,
     KVEventBatch,
+    KVEventProfile,
     KVEventRecord,
     RequestSnapshotEntry,
 )
@@ -57,6 +59,9 @@ from tests.v1.mp_scheduler_adapter_test_utils import (
     make_scheduler_adapter,
     ready_future,
 )
+import lmcache.v1.client.kv_event_subscriber as subscriber_mod
+
+EVENT_PROFILE = KVEventProfile("native-v1", 2)
 
 
 class FakeRequestClient:
@@ -149,7 +154,7 @@ def _event_adapter(
         vllm_block_size=16,
         parallel_strategy=parallel_strategy or _parallel_strategy(),
         extra_config=extra_config,
-        enable_kv_events=True,
+        event_profile=EVENT_PROFILE,
     )
     assert ready.wait(5)
     return adapter, client, senders
@@ -161,9 +166,9 @@ def _event_record(kind: str = "stored", chunk: bytes = b"chunk") -> KVEventRecor
         kind=kind,
         medium="CPU",
         model_name="test-model",
-        block_hashes=[chunk],
-        parent_block_hash=None,
-        token_ids=[1, 2] if kind == "stored" else [],
+        world_size=1,
+        binding=EventBinding(EVENT_PROFILE, (chunk,), b"parent"),
+        token_bytes=pack_token_ids([1, 2]) if kind == "stored" else b"",
     )
 
 
@@ -2373,7 +2378,7 @@ def test_pushed_cpu_events_preserve_transitions_without_worker_polls(
     try:
         _complete_event_store(fake_adapter[0])
         assert adapter.get_kv_events() == []
-        stored = replace(_event_record(), parent_block_hash=b"parent")
+        stored = _event_record()
         batch = KVEventBatch(
             True,
             7,
@@ -2383,7 +2388,6 @@ def test_pushed_cpu_events_preserve_transitions_without_worker_polls(
                 _event_record("removed", b"unknown"),
                 stored,
                 stored,
-                replace(stored, medium="STORAGE"),
             ],
         )
         senders[-1](batch)
@@ -2397,11 +2401,13 @@ def test_pushed_cpu_events_preserve_transitions_without_worker_polls(
         )
         events = adapter.get_kv_events()
         assert len(events) == 1 and isinstance(events[0], CacheStoreEvent)
-        assert (events[0].parent_block_hash, events[0].token_ids, events[0].medium) == (
-            b"parent",
-            [1, 2],
-            "CPU",
-        )
+        assert (
+            events[0].block_hashes,
+            events[0].parent_block_hash,
+            events[0].token_ids,
+            events[0].block_size,
+            events[0].medium,
+        ) == ([b"chunk"], b"parent", [1, 2], EVENT_PROFILE.block_size, "CPU")
         senders[-1](replace(batch, events=[_event_record("removed"), stored]))
         assert [type(e) for e in adapter.get_kv_events()] == [
             CacheRemoveEvent,
@@ -2413,7 +2419,7 @@ def test_pushed_cpu_events_preserve_transitions_without_worker_polls(
         for _ in range(10):
             assert adapter.get_kv_events() == []
         client.subscribe_kv_events.assert_called_once_with(
-            adapter.instance_id, "test-model", 0, 1024
+            adapter.instance_id, "test-model", 0, 1024, 1, EVENT_PROFILE
         )
     finally:
         adapter.shutdown()
@@ -2506,7 +2512,7 @@ def test_kv_event_reconnect_is_delayed_and_shutdown_stops_receiver(
         "test-model",
         16,
         _parallel_strategy(),
-        enable_kv_events=True,
+        event_profile=EVENT_PROFILE,
     )
     try:
         assert adapter.get_kv_events() == []
@@ -2659,14 +2665,14 @@ def test_scheduler_shutdown_waits_for_callback_before_heartbeat_and_client_close
     adapter, client, senders = _event_adapter(fake_adapter)
     entered = threading.Event()
     release = threading.Event()
-    event_type = adapter_mod.CacheStoreEvent
+    event_type = subscriber_mod.CacheStoreEvent
 
     def blocking_event(**kwargs: Any) -> CacheStoreEvent:
         entered.set()
         assert release.wait(5)
         return event_type(**kwargs)
 
-    monkeypatch.setattr(adapter_mod, "CacheStoreEvent", blocking_event)
+    monkeypatch.setattr(subscriber_mod, "CacheStoreEvent", blocking_event)
     sender = threading.Thread(
         target=senders[0], args=(KVEventBatch(True, 7, 1, False, [_event_record()]),)
     )
