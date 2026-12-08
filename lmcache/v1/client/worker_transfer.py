@@ -28,6 +28,7 @@ from lmcache.v1.common.api import MemoryLayoutDesc
 from lmcache.v1.common.custom_types import (
     EngineType,
     GroupLayout,
+    KVEventProfile,
     RegisterEngineDrivenContextPayload,
     RegisterEngineDrivenContextResponse,
 )
@@ -346,6 +347,7 @@ class TransferContext(ABC):
         engine_group_infos: Sequence[EngineGroupInfo] = (),
         engine_type: EngineType = EngineType.VLLM,
         lmcache_chunk_tokens: int | None = None,
+        event_profile: KVEventProfile | None = None,
     ) -> None:
         """Register KV caches with the server and wait for ACK.
 
@@ -608,6 +610,7 @@ class LMCacheDrivenTransferContext(TransferContext):
         engine_group_infos: Sequence[EngineGroupInfo] = (),
         engine_type: EngineType = EngineType.VLLM,
         lmcache_chunk_tokens: int | None = None,
+        event_profile: KVEventProfile | None = None,
     ) -> None:
         """Register the worker KV cache with the LMCache server.
 
@@ -622,6 +625,7 @@ class LMCacheDrivenTransferContext(TransferContext):
             engine_type: Serving engine that produced the caches.
             lmcache_chunk_tokens: Effective logical tokens per LMCache chunk,
                 or ``None`` to use the server default.
+            event_profile: Native KV-event identity contract, or ``None``.
 
         Raises:
             RuntimeError: If event IPC is unsupported for the KV-cache device,
@@ -648,7 +652,7 @@ class LMCacheDrivenTransferContext(TransferContext):
                     engine_type,
                     layout_hints or {},
                     list(engine_group_infos),
-                    None,
+                    event_profile,
                     lmcache_chunk_tokens,
                     self._worker_set_id,
                 )
@@ -951,6 +955,7 @@ class EngineDrivenTransferContext(TransferContext):
         engine_group_infos: Sequence[EngineGroupInfo] = (),
         engine_type: EngineType = EngineType.VLLM,
         lmcache_chunk_tokens: int | None = None,
+        event_profile: KVEventProfile | None = None,
     ) -> None:
         """Register KV caches with the engine-driven context server.
 

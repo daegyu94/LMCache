@@ -162,6 +162,9 @@ def _coalesce_store_metadata(
         block_ids=merged_block_ids,
         start=first.op.start,
         end=last.op.end,
+        event_bindings=tuple(
+            b for meta in request_metas for b in meta.op.event_bindings
+        ),
     )
     return LMCacheMPRequestMetadata(
         request_id=first.request_id,

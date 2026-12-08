@@ -73,6 +73,10 @@ from lmcache.integration.vllm.kv_cache_groups import (
     tokens_per_group_block,
     vllm_mamba_cache_mode,
 )
+from lmcache.integration.vllm.kv_event_sender import (
+    build_event_bindings,
+    build_event_profile,
+)
 from lmcache.integration.vllm.lazy_offload_manager import LazyOffloadManager
 from lmcache.integration.vllm.lmcache_mp_metadata import (
     LMCacheMPConnectorMetadata,
@@ -94,7 +98,7 @@ from lmcache.integration.vllm.utils import (
 )
 from lmcache.v1.client.worker_transfer import LMCacheDrivenTransferContext
 from lmcache.v1.common.banner import print_banner_once
-from lmcache.v1.common.custom_types import RequestSnapshotEntry
+from lmcache.v1.common.custom_types import KVEventProfile, RequestSnapshotEntry
 from lmcache.v1.common.engine_dtype import (
     KV_DTYPE_TAG_NAME,
     kv_dtype_tag_code,
@@ -675,6 +679,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     _num_hash_lookahead_tokens: int = 0
     # Draft tokens per step; 0 when speculative decoding is off.
     _num_speculative_tokens: int = 0
+    # Native KV-event identity contract; None while vLLM KV events are off.
+    _event_profile: KVEventProfile | None = None
 
     def __init__(
         self,
@@ -786,6 +792,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         self._enable_kv_events = bool(
             getattr(vllm_config, "kv_events_config", None) is not None
             and vllm_config.kv_events_config.enable_kv_cache_events
+        )
+        self._event_profile = (
+            build_event_profile(vllm_config) if self._enable_kv_events else None
         )
 
         self._eager_prefetch: bool = bool(
@@ -977,6 +986,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 extra_config=_worker_extra_config(vllm_config),
                 required_chunk_alignment=scheduler_block_size,
             )
+            self.worker_adapter.event_profile = self._event_profile
             # Requests whose blocks vLLM keeps until they are in finished_sending.
             self._delay_free_req_ids = set()
             # The ordering event recorded when the current step's metadata was
@@ -2481,6 +2491,14 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             num_hash_lookahead_tokens=self._num_hash_lookahead_tokens,
         )
         if r_meta is not None:
+            if self._event_profile is not None:
+                r_meta.op.event_bindings = build_event_bindings(
+                    request_tracker.request,
+                    self._event_profile,
+                    r_meta.op.start,
+                    r_meta.op.end,
+                    lmcache_tokens_per_chunk,
+                )
             used_blocks: list[int] = []
             block_state = getattr(scheduler_output, "kv_connector_block_state", None)
             offloads = getattr(block_state, "boundary_state_offloads", {})

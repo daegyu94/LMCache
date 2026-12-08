@@ -145,6 +145,11 @@ class LMCacheMPRequestTracker:
     # time would put the context length back on the scheduler's critical path.
     packed_tokens: bytearray = field(default_factory=bytearray)
 
+    @property
+    def request(self) -> "Request":
+        """The tracked vLLM request, which grows its block hashes in place."""
+        return self._request
+
     def __init__(self, request: "Request") -> None:
         self._request = request
         self.request_id = request.request_id

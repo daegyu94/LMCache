@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Standard
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol
 import enum
@@ -41,8 +41,10 @@ from lmcache.v1.common.custom_types import (
     KV_EVENT_KIND_STORED,
     BlockAllocationRecord,
     EngineType,
+    EventBinding,
     IPCCacheServerKey,
     KVEventBatch,
+    KVEventProfile,
     KVEventRecord,
     RequestSnapshot,
     RequestSnapshotEntry,
@@ -528,6 +530,8 @@ class LoadStoreOp:
     """For a store: an id the scheduler gave the blocks it holds for this
     store, reported back by :meth:`LMCacheMPWorkerAdapter.pop_ended_pins`
     once the store ended. None when the scheduler holds nothing for it."""
+    event_bindings: tuple[EventBinding, ...] = ()
+    """Native block identities, one per STORE chunk; empty stores unbound."""
 
     @property
     def flat_block_ids(self) -> list[int]:
@@ -1457,6 +1461,8 @@ class LMCacheMPWorkerAdapter:
         self.engine_group_infos: list[EngineGroupInfo] = []
         # Transport context for transfer operations.
         self.transfer_ctx: TransferContext | None = None
+        # Native KV-event identity contract sent with every registration.
+        self.event_profile: KVEventProfile | None = None
         # Publishing a freshly registered context and shutdown() both take
         # this lock: shutdown marks itself started under it, and a context is
         # published only if shutdown has not started, so shutdown always sees
@@ -1772,6 +1778,7 @@ class LMCacheMPWorkerAdapter:
                 engine_group_infos=self.engine_group_infos,
                 engine_type=EngineType.VLLM,
                 lmcache_chunk_tokens=self.lmcache_tokens_per_chunk,
+                event_profile=self.event_profile,
             )
         except TimeoutError:
             # Never published, so there is nothing to roll back: close the
@@ -2041,6 +2048,7 @@ class LMCacheMPWorkerAdapter:
             cache_salt=cache_salt,
             request_configs=request_configs,
         )
+        key = replace(key, event_bindings=op.event_bindings)
         transfer_ctx = self._require_transfer_ctx("submitting store requests")
         future = transfer_ctx.submit_store(
             request_id,
