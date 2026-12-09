@@ -16,6 +16,7 @@ from lmcache.v1.common.custom_types import (
 )
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
+from lmcache.v1.multiprocess.modules import kv_events
 from lmcache.v1.transport.errors import InvalidRequestError
 from lmcache.v1.transport.grpc.method_registry import get_method_codec_registry
 from tests.v1.multiprocess.test_worker_liveness import (
@@ -350,8 +351,8 @@ def test_lookup_checked_under_an_earlier_profile_keeps_the_current_candidate() -
     assert module.get_store_binding(obj) == (current, key.token_bytes)
 
 
-def test_store_replaces_a_lookup_binding_from_an_earlier_profile() -> None:
-    """Re-registered workers can STORE a chunk a LOOKUP bound under the old one."""
+def test_lookup_binding_from_an_earlier_profile_lives_until_l1_drops_it() -> None:
+    """Like a STORE's: re-registered workers rebind the chunk after eviction."""
     module, bus = _event_module()
     profiles = {"model": PROFILE}
     module.find_event_profile = lambda model, world: profiles.get(model)
@@ -363,26 +364,40 @@ def test_store_replaces_a_lookup_binding_from_an_earlier_profile() -> None:
         replace(key, event_bindings=(_FIRST,)), obj, [obj.chunk_hash], 0, 4
     )
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[obj], l1_tag="one")
-    assert module.get_store_binding(obj) == (_FIRST, key.token_bytes)
-
-    # Under the same profile a different STORE still conflicts.
-    other = replace(_FIRST, block_hashes=(5, 6))
-    with pytest.raises(InvalidRequestError, match="conflicting"):
-        module.bind_store(replace(key, event_bindings=(other,)), [obj], PROFILE, 4, "a")
-
     profiles["model"] = KVEventProfile("native-v2", 2)
-    # A STORE admitted under the earlier profile cannot take it over.
-    with pytest.raises(InvalidRequestError, match="conflicting"):
-        module.bind_store(replace(key, event_bindings=(other,)), [obj], PROFILE, 4, "a")
     current = EventBinding(profiles["model"], (7, 8), None)
-    module.bind_store(
-        replace(key, event_bindings=(current,)), [obj], profiles["model"], 4, "b"
-    )
-    _publish_kv(bus, EventType.MP_STORE_BINDINGS_RELEASED, transfer_key="b")
-    assert module.get_store_binding(obj) == (current, key.token_bytes)
-    # A STORE's binding is not replaced when the profile changes again.
-    profiles["model"] = PROFILE
     with pytest.raises(InvalidRequestError, match="conflicting"):
         module.bind_store(
-            replace(key, event_bindings=(_FIRST,)), [obj], PROFILE, 4, "c"
+            replace(key, event_bindings=(current,)), [obj], profiles["model"], 4, "s"
         )
+    module.offer_lookup_bindings(
+        replace(key, event_bindings=(current,)), obj, [obj.chunk_hash], 0, 4
+    )
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[obj], l1_tag="two")
+    assert module.get_store_binding(obj) == (_FIRST, key.token_bytes)
+    _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=[obj], l1_tag="one")
+    _publish_kv(bus, EventType.L1_KEYS_EVICTED, keys=[obj], l1_tag="two")
+    assert module.get_store_binding(obj) is None
+    module.offer_lookup_bindings(
+        replace(key, event_bindings=(current,)), obj, [obj.chunk_hash], 0, 4
+    )
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[obj], l1_tag="one")
+    assert module.get_store_binding(obj) == (current, key.token_bytes)
+
+
+def test_lookup_candidates_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Old candidates age out; the newest stay usable."""
+    monkeypatch.setattr(kv_events, "_TOKEN_BINDING_CACHE_SIZE", 4)
+    module, bus = _event_module()
+    module.find_event_profile = lambda model, world: PROFILE
+    key = IPCCacheServerKey.from_token_ids(
+        "model", 1, 0, (1, 2, 3, 4), start=0, end=4, request_id="id"
+    )
+    objs = [_event_key(i) for i in range(1, 7)]
+    for obj in objs:
+        module.offer_lookup_bindings(
+            replace(key, event_bindings=(_FIRST,)), obj, [obj.chunk_hash], 0, 4
+        )
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=objs, l1_tag="one")
+    bound = [module.get_store_binding(obj) is not None for obj in objs]
+    assert bound == [False] * 3 + [True] * 3

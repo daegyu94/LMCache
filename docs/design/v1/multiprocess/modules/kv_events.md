@@ -122,9 +122,13 @@ cannot consume them, and are kept in a bounded LRU cache. When a
 chunk commits to L1 and has no retained descriptor, its candidate becomes the
 retained descriptor and then lives like a STORE's. A candidate whose profile no
 longer matches the scope's registration (the workers re-registered under
-another profile) is dropped instead. A retained descriptor that came from a
-LOOKUP and predates the scope's current profile may be replaced by a STORE
-or by a newer candidate; a STORE's descriptor is never replaced. A retained descriptor always
+another profile) is dropped instead. Once retained, a LOOKUP's descriptor is
+never replaced, like a STORE's: after such a re-registration it stays until
+the chunk leaves L1, and the profile change is left to the engine sender as
+for STORE. A retained descriptor always
 wins over a candidate, so a LOOKUP never conflicts with a STORE. Because a
 candidate holds no reservation, an abandoned, replaced or failed lookup leaves
-nothing to release; a candidate whose chunk never commits ages out.
+nothing to release; a candidate whose chunk never commits ages out. Any commit
+of the chunk consumes its candidate, so if another prefetch commits it first
+and the chunk then leaves L1, this lookup's later load commits it without a
+descriptor: its events are missing, never wrong.
