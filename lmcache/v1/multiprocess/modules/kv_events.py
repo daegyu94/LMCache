@@ -115,8 +115,6 @@ class _BoundChunk:
     binding: EventBinding
     token_bytes: bytes
     pending: set[str] = field(default_factory=set)
-    # Promoted from a LOOKUP candidate rather than supplied by a STORE.
-    from_lookup: bool = False
 
 
 class CommittedKVResidency:
@@ -514,27 +512,13 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
                 raise InvalidRequestError(
                     "native STORE binding unavailable during event loss recovery"
                 )
-            # A STORE admitted under the scope's current profile may replace a
-            # LOOKUP binding from an earlier one; an older STORE may not.
-            current = self.find_event_profile(key.model_name, key.world_size)
-            replaces = {
-                chunk
-                for chunk in prepared
-                if profile == current and self._is_stale_lookup_binding(chunk, current)
-            }
             for chunk, (binding, packed) in prepared.items():
                 old = self._bound.get(chunk)
-                if (
-                    old is not None
-                    and chunk not in replaces
-                    and (old.binding != binding or old.token_bytes != packed)
+                if old is not None and (
+                    old.binding != binding or old.token_bytes != packed
                 ):
                     raise InvalidRequestError("conflicting native STORE binding")
             for chunk, (binding, packed) in prepared.items():
-                if chunk in replaces:
-                    self._bound[chunk] = _BoundChunk(
-                        binding, packed, self._bound[chunk].pending
-                    )
                 self._bound.setdefault(chunk, _BoundChunk(binding, packed)).pending.add(
                     transfer
                 )
@@ -627,19 +611,6 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
             state = self._bound.get(_chunk_key(key))
             return (state.binding, state.token_bytes) if state is not None else None
 
-    def _is_stale_lookup_binding(
-        self, chunk: _ChunkKey, current: KVEventProfile | None
-    ) -> bool:
-        """Whether a LOOKUP-promoted binding predates the scope's profile.
-
-        Workers that re-register under another profile while the chunk stays
-        in L1 may replace it; a STORE's binding is never replaced here.
-        """
-        state = self._bound.get(chunk)
-        return (
-            state is not None and state.from_lookup and state.binding.profile != current
-        )
-
     def _collect_binding(self, chunk: _ChunkKey) -> None:
         state = self._bound.get(chunk)
         if (
@@ -704,10 +675,14 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
                     self._collect_binding(chunk)
                 return
             if event.event_type == EventType.MP_LOOKUP_BINDINGS:
+                profiles: dict[tuple[str, int], KVEventProfile | None] = {}
                 for chunk, binding, packed in event.metadata["candidates"]:
+                    scope = (chunk[0], chunk[1])
+                    if scope not in profiles:
+                        profiles[scope] = self.find_event_profile(*scope)
                     # A lookup checked before a re-registration must not
                     # replace a current candidate.
-                    if binding.profile != self.find_event_profile(chunk[0], chunk[1]):
+                    if binding.profile != profiles[scope]:
                         continue
                     self._lookup_candidates[chunk] = binding, packed
                     self._lookup_candidates.move_to_end(chunk)
@@ -745,16 +720,8 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
                     current = self.find_event_profile(chunk[0], chunk[1])
                     candidate = self._lookup_candidates.pop(chunk)
                     # A candidate checked under an earlier registration is stale.
-                    if candidate[0].profile == current and (
-                        chunk not in self._bound
-                        or self._is_stale_lookup_binding(chunk, current)
-                    ):
-                        old = self._bound.get(chunk)
-                        self._bound[chunk] = _BoundChunk(
-                            *candidate,
-                            pending=old.pending if old is not None else set(),
-                            from_lookup=True,
-                        )
+                    if candidate[0].profile == current and chunk not in self._bound:
+                        self._bound[chunk] = _BoundChunk(*candidate)
                 announced = self._announced.get(chunk)
                 if not self._residency.is_committed(key):
                     if announced is not None:
