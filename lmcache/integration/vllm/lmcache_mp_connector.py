@@ -942,6 +942,17 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 event_profile=self._event_profile,
             )
             self.request_trackers: dict[str, LMCacheMPRequestTracker] = {}
+            if self._event_profile is not None:
+                profile = self._event_profile
+                self.scheduler_adapter.bind_lookup = lambda request_id, start, end: (
+                    build_event_bindings(
+                        self.request_trackers[request_id].request,
+                        profile,
+                        start,
+                        end,
+                        self.scheduler_adapter.lmcache_tokens_per_chunk,
+                    )
+                )
             # Scheduler-thread-only references, removed on finish or shutdown.
             # Transfer trackers do not cover requests still waiting for lookup.
             self._observed_requests: dict[str, Request] = {}

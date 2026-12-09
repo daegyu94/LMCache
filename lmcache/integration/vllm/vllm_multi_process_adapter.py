@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Standard
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol
@@ -741,6 +741,10 @@ class LMCacheMPSchedulerAdapter:
         self._store_request_pending_counts: dict[str, int] = {}
 
         self._kv_events_enabled = event_profile is not None
+        # Binds a LOOKUP's complete chunks, given (request_id, start, end).
+        self.bind_lookup: Callable[[str, int, int], tuple[EventBinding, ...]] | None = (
+            None
+        )
         # Keep the UUID identity in the existing signed-int64 RPC field.
         self.instance_id: int | None = (
             uuid.uuid4().int & ((1 << 63) - 1) if event_profile is not None else None
@@ -907,6 +911,10 @@ class LMCacheMPSchedulerAdapter:
             cache_salt=cache_salt,
             request_configs=request_configs,
         ).no_worker_id_version()
+        if self.bind_lookup is not None:
+            key = replace(
+                key, event_bindings=self.bind_lookup(request_id, start, aligned_end)
+            )
 
         # Do not wait for the acknowledgement here: that is a full server
         # round trip on the scheduler thread.

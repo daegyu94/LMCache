@@ -60,13 +60,14 @@ def build_event_bindings(
     Args:
         request: Scheduler request owning the hashes of its GPU events.
         profile: Profile registered by this engine's workers.
-        start: First stored token, a chunk boundary.
-        end: End of the last stored chunk.
+        start: First token of the range, a chunk boundary.
+        end: End of the last chunk of the range.
         chunk_size: Tokens per LMCache chunk.
 
     Returns:
         One binding per chunk, or none for a request whose hashes cover more
-        than its tokens (salt, LoRA, multimodal, embeddings or session).
+        than its tokens (salt, LoRA, multimodal, embeddings or session), or
+        that has not hashed the whole range yet.
     """
     if (
         request.cache_salt
@@ -74,6 +75,7 @@ def build_event_bindings(
         or request.mm_features
         or request.prompt_embeds is not None
         or getattr(request, "session_id", None) is not None
+        or len(request.block_hashes) < end // profile.block_size
     ):
         return ()
     size = profile.block_size
