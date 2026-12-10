@@ -464,10 +464,13 @@ class _ChunkTokens:
     Attributes:
         token_ids: The chunk's token ids.
         token_offset: Position of its first token in the stored sequence.
+        parent_hash: Chunk hash of the preceding chunk, or ``None`` for the
+            first chunk or when the emitter no longer knew it.
     """
 
     token_ids: tuple[int, ...]
     token_offset: int
+    parent_hash: bytes | None = None
 
 
 # Stands in for a chunk the binding cache does not know, so a STORE entry
@@ -694,11 +697,12 @@ class CacheEventSubscriber(EventSubscriber):
         chunk_hashes: list[bytes] = event.metadata["chunk_hashes"]
         token_chunks: list[list[int]] = event.metadata["token_chunks"]
         token_offsets: list[int] = event.metadata["token_offsets"]
-        for chunk_hash, chunk, offset in zip(
-            chunk_hashes, token_chunks, token_offsets, strict=True
+        parent_hashes: list[bytes | None] = event.metadata["parent_hashes"]
+        for chunk_hash, chunk, offset, parent in zip(
+            chunk_hashes, token_chunks, token_offsets, parent_hashes, strict=True
         ):
             self._token_bindings[chunk_hash] = _ChunkTokens(
-                token_ids=tuple(chunk), token_offset=offset
+                token_ids=tuple(chunk), token_offset=offset, parent_hash=parent
             )
             self._token_bindings.move_to_end(chunk_hash)
         if len(self._token_bindings) <= _TOKEN_BINDING_CACHE_SIZE:
@@ -762,6 +766,9 @@ class CacheEventSubscriber(EventSubscriber):
             size_bytes=size_bytes,
             token_ids=list(binding.token_ids),
             token_offset=binding.token_offset,
+            parent_hash_hex=(
+                binding.parent_hash.hex() if binding.parent_hash is not None else ""
+            ),
         )
 
     def _record(

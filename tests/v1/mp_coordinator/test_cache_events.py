@@ -189,6 +189,7 @@ def test_tokens_stored_events_publish_no_batches():
                 "chunk_hashes": [_key(1).chunk_hash],
                 "token_chunks": [[1, 2]],
                 "token_offsets": [0],
+                "parent_hashes": [None],
             },
         ),
     )
@@ -213,6 +214,7 @@ def test_tokens_event_stamps_store_entries():
                 "chunk_hashes": [_key(1).chunk_hash],
                 "token_chunks": [[1, 2]],
                 "token_offsets": [0],
+                "parent_hashes": [None],
             },
         ),
         Event(
@@ -247,6 +249,50 @@ def test_tokens_event_stamps_store_entries():
     assert l2_store.entries[0].token_offset == 0
 
 
+def test_tokens_event_stamps_the_parent_chunk_hash():
+    """A STORE entry names the chunk before it, so a consumer can chain
+    chunks without LMCache's hasher; an unknown parent is empty and the
+    chunk's offset tells it apart from a first chunk."""
+    sink = _RecordingSink()
+    subscriber = _subscriber(sink)
+
+    keys = [_key(1), _key(2), _key(3)]
+    _dispatch(
+        subscriber,
+        Event(
+            event_type=EventType.MP_TOKENS,
+            metadata={
+                "chunk_hashes": [k.chunk_hash for k in keys[:2]],
+                "token_chunks": [[1, 2], [3, 4]],
+                "token_offsets": [0, 2],
+                "parent_hashes": [None, keys[0].chunk_hash],
+            },
+        ),
+        Event(
+            event_type=EventType.MP_TOKENS,
+            metadata={
+                "chunk_hashes": [keys[2].chunk_hash],
+                "token_chunks": [[5, 6]],
+                "token_offsets": [4],
+                "parent_hashes": [None],
+            },
+        ),
+        Event(
+            event_type=EventType.L2_KEYS_STORED,
+            metadata={"keys": keys, "sizes": [1, 1, 1], "backend": "fs"},
+        ),
+    )
+    subscriber.flush()
+
+    [[store]] = sink.published
+    assert [e.parent_hash_hex for e in store.entries] == [
+        "",
+        keys[0].chunk_hash.hex(),
+        "",
+    ]
+    assert [e.token_offset for e in store.entries] == [0, 2, 4]
+
+
 def test_tokens_event_stamps_the_chunks_offset():
     """Each chunk carries its own position, so a mid-sequence chunk is
     stamped with its offset rather than the batch's first."""
@@ -262,6 +308,7 @@ def test_tokens_event_stamps_the_chunks_offset():
                 "chunk_hashes": [key.chunk_hash for key in keys],
                 "token_chunks": [[1, 2], [3, 4]],
                 "token_offsets": [256, 512],
+                "parent_hashes": [None, None],
             },
         ),
         Event(
@@ -298,6 +345,7 @@ def test_token_binding_cache_evicts_oldest_down_to_half(monkeypatch):
                 "chunk_hashes": [key.chunk_hash for key in keys],
                 "token_chunks": [[1, 2], [3, 4], [5, 6]],
                 "token_offsets": [0, 256, 512],
+                "parent_hashes": [None, None, None],
             },
         ),
         Event(
@@ -339,6 +387,7 @@ def test_token_binding_eviction_warns(monkeypatch):
                 "chunk_hashes": [_key(i).chunk_hash for i in (1, 2, 3)],
                 "token_chunks": [[1, 2], [3, 4], [5, 6]],
                 "token_offsets": [0, 256, 512],
+                "parent_hashes": [None, None, None],
             },
         ),
     )
@@ -360,6 +409,7 @@ def test_mismatched_token_chunks_raise():
                     "chunk_hashes": [_key(1).chunk_hash, _key(2).chunk_hash],
                     "token_chunks": [[1, 2]],
                     "token_offsets": [0, 256],
+                    "parent_hashes": [None, None],
                 },
             ),
         )
@@ -378,6 +428,7 @@ def test_mismatched_token_offsets_raise():
                     "chunk_hashes": [_key(1).chunk_hash, _key(2).chunk_hash],
                     "token_chunks": [[1, 2], [3, 4]],
                     "token_offsets": [0],
+                    "parent_hashes": [None],
                 },
             ),
         )
@@ -846,6 +897,7 @@ def test_token_bindings_feed_the_key_directory_end_to_end():
                 "chunk_hashes": [_key(1).chunk_hash, _key(2).chunk_hash],
                 "token_chunks": [[1, 2], [3, 4]],
                 "token_offsets": [0, 256],
+                "parent_hashes": [None, None],
             },
         ),
         Event(

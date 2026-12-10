@@ -32,9 +32,12 @@ UNKNOWN_TOKEN_OFFSET = -1
 
 CACHE_EVENT_SCHEMA_VERSION = 1
 """Version of the cache-event wire shape: :class:`CacheEventBatch` as carried
-by ``POST /events``. Bumped when a field is added, removed or changes meaning,
-so an ``events``-level trace file names the shape its records hold and a
-replayer can refuse one it does not understand."""
+by ``POST /events``. Bumped when a field is removed, changes meaning, or is
+added without a default, so an ``events``-level trace file names the shape its
+records hold and a replayer can refuse one it does not understand. A field
+added with a default does not bump it: decoding ignores fields it does not
+know and defaults the ones a record lacks, so either build replays the
+other's traces."""
 
 
 class CacheEventType(str, Enum):
@@ -147,19 +150,27 @@ class CacheEventEntry:
         token_offset: Token position of the chunk's first token in the
             sequence it was stored under; prefix-chained chunk hashes do
             not reveal it. :data:`UNKNOWN_TOKEN_OFFSET` when unreported.
+        parent_hash_hex: Hex ``chunk_hash`` of the chunk before this one in
+            the stored sequence, so a consumer can chain chunks without
+            LMCache's hasher. Empty for the first chunk (``token_offset``
+            ``0``) and when the emitter does not know it; the offset tells
+            the two apart.
     """
 
     key: EncodedObjectKey
     size_bytes: int = 0
     token_ids: list[int] = field(default_factory=list)
     token_offset: int = UNKNOWN_TOKEN_OFFSET
+    parent_hash_hex: str = ""
 
     def __post_init__(self) -> None:
         """Enforce intrinsic invariants.
 
         Raises:
-            ValueError: If ``size_bytes`` is negative, or ``token_offset``
-                is negative and not :data:`UNKNOWN_TOKEN_OFFSET`.
+            ValueError: If ``size_bytes`` is negative, ``token_offset`` is
+                negative and not :data:`UNKNOWN_TOKEN_OFFSET`, or
+                ``parent_hash_hex`` is neither empty nor a hex hash as long
+                as the key's ``chunk_hash_hex``.
         """
         if self.size_bytes < 0:
             raise ValueError(f"size_bytes must be >= 0 (got {self.size_bytes})")
@@ -168,6 +179,25 @@ class CacheEventEntry:
                 f"token_offset must be >= 0 or UNKNOWN_TOKEN_OFFSET "
                 f"({UNKNOWN_TOKEN_OFFSET}), got {self.token_offset}"
             )
+        if self.parent_hash_hex:
+            # Rejected here, at decode, so a bad value fails the request
+            # instead of a view after the gate has admitted the batch.
+            try:
+                parent = bytes.fromhex(self.parent_hash_hex)
+            except ValueError as e:
+                raise ValueError(
+                    f"parent_hash_hex is not hex: {self.parent_hash_hex!r}"
+                ) from e
+            # fromhex skips whitespace, so compare the decoded length too.
+            if not (
+                2 * len(parent)
+                == len(self.parent_hash_hex)
+                == len(self.key.chunk_hash_hex)
+            ):
+                raise ValueError(
+                    f"parent_hash_hex {self.parent_hash_hex!r} is not a hash "
+                    f"of {len(self.key.chunk_hash_hex)} hex digits"
+                )
 
 
 @dataclass(frozen=True)

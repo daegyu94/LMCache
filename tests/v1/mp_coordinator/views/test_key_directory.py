@@ -45,6 +45,7 @@ def _batch(
     ts: float = 0.0,
     token_ids: list[int] | None = None,
     token_offset: int = 0,
+    parent_hash_hex: str = "",
 ) -> CacheEventBatch:
     entries = [
         CacheEventEntry(
@@ -52,6 +53,7 @@ def _batch(
             size_bytes=size_bytes,
             token_ids=token_ids or [],
             token_offset=token_offset,
+            parent_hash_hex=parent_hash_hex,
         )
         for k in (keys or [_key(0xAA)])
     ]
@@ -383,6 +385,92 @@ def test_bindings_are_returned_in_request_order():
         (),
         (1,),
     ]
+
+
+def test_parent_hash_is_kept_and_survives_capture_and_restore():
+    live = KeyDirectory()
+    live.consume(_batch(seq=1, keys=[_key(1)], token_ids=[1, 2], token_offset=0))
+    live.consume(
+        _batch(
+            seq=2,
+            keys=[_key(2)],
+            token_ids=[3, 4],
+            token_offset=2,
+            parent_hash_hex=_chash(1).hex(),
+        )
+    )
+    expected = [(0, None), (2, _chash(1)), (UNKNOWN_TOKEN_OFFSET, None)]
+    assert live.get_chunk_lineage([_chash(1), _chash(2), _chash(9)]) == expected
+
+    state = live.capture()
+    # A build that predates parent hashes unpacks bindings as 3-tuples.
+    assert {len(binding) for binding in state["bindings"]} == {3}
+    restored = KeyDirectory()
+    restored.restore(state)
+    assert restored.get_chunk_lineage([_chash(1), _chash(2), _chash(9)]) == expected
+
+
+def test_restore_accepts_bindings_captured_without_parent_hashes():
+    live = KeyDirectory()
+    live.consume(_batch(seq=1, keys=[_key(1)], token_ids=[1, 2], token_offset=0))
+    state = dict(live.capture())
+    del state["binding_parents"]
+
+    restored = KeyDirectory()
+    restored.restore(state)
+    assert _tokens(restored, 1) == [[1, 2]]
+    assert restored.get_chunk_lineage([_chash(1)]) == [(0, None)]
+
+
+def test_restore_without_a_parent_keeps_the_known_one():
+    """An emitter that no longer knows a mid-sequence chunk's parent does
+    not erase what an earlier store reported."""
+    directory = KeyDirectory()
+    parent = _chash(1).hex()
+    directory.consume(
+        _batch(
+            seq=1,
+            keys=[_key(2)],
+            token_ids=[3, 4],
+            token_offset=2,
+            parent_hash_hex=parent,
+        )
+    )
+    directory.consume(_batch(seq=2, keys=[_key(2)], token_ids=[3, 4], token_offset=2))
+    assert directory.get_chunk_lineage([_chash(2)]) == [(2, _chash(1))]
+
+
+def test_restore_without_an_offset_keeps_the_known_one():
+    directory = KeyDirectory()
+    parent = _chash(1).hex()
+    directory.consume(
+        _batch(
+            seq=1,
+            keys=[_key(2)],
+            token_ids=[3, 4],
+            token_offset=2,
+            parent_hash_hex=parent,
+        )
+    )
+    directory.consume(
+        _batch(
+            seq=2,
+            keys=[_key(2)],
+            token_ids=[3, 4],
+            token_offset=UNKNOWN_TOKEN_OFFSET,
+        )
+    )
+    assert directory.get_chunk_lineage([_chash(2)]) == [(2, _chash(1))]
+
+
+@pytest.mark.parametrize("parent_hash_hex", ["zz" * 4, "01" * 3, "01 02 03"])
+def test_malformed_parent_hash_is_rejected(parent_hash_hex: str):
+    with pytest.raises(ValueError, match="parent_hash_hex"):
+        CacheEventEntry(
+            key=_key(1).to_encoded_object_key(),
+            token_offset=2,
+            parent_hash_hex=parent_hash_hex,
+        )
 
 
 def test_restore_replaces_tokens_and_offset():

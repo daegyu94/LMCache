@@ -587,7 +587,10 @@ Wire form is the point. A replayer posts `args` to a coordinator with no
 conversion, and a recorded file has exactly the compatibility with a newer
 coordinator that a live server would have. `CACHE_EVENT_SCHEMA_VERSION` in
 `level_meta` names the shape; bump it in `mp_coordinator/api.py` when a
-batch field is added, removed or changes meaning. Event readers ignore the
+batch field is removed, changes meaning, or is added without a default. A
+field added with a default keeps the version: decoding ignores fields it
+does not know and defaults the ones a record lacks, so older and newer
+builds replay each other's traces. Event readers ignore the
 header's storage `trace_schema_version`; storage API changes do not invalidate
 recorded cache-event streams. Shared `format_version` validation still applies.
 

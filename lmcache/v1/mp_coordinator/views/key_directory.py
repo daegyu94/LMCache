@@ -174,6 +174,8 @@ class _TokenBinding:
     token_ids: np.ndarray
     token_offset: int
     keys: set[ObjectKey]
+    # Preceding chunk's hash; None for a first chunk or an unreported one.
+    parent_hash: bytes | None = None
     missing: set[ObjectKey] = field(default_factory=set)
 
     def is_missing_a_key_in(self, namespace: BlendNamespace) -> bool:
@@ -444,6 +446,28 @@ class KeyDirectory(View):
             == key
         ]
 
+    def get_chunk_lineage(
+        self, chunk_hashes: list[bytes]
+    ) -> list[tuple[int, bytes | None]]:
+        """Return where each requested chunk sits and which chunk precedes it.
+
+        Args:
+            chunk_hashes: ``ObjectKey.chunk_hash`` values to look up.
+
+        Returns:
+            One ``(token_offset, parent_hash)`` per requested hash, in
+            request order. ``parent_hash`` is ``None`` for a first chunk
+            (offset ``0``) and for a chunk whose emitter did not report its
+            parent; unknown chunks get ``(UNKNOWN_TOKEN_OFFSET, None)``.
+        """
+        with self._lock:
+            return [
+                (binding.token_offset, binding.parent_hash)
+                if (binding := self._token_bindings.get(chunk_hash)) is not None
+                else (UNKNOWN_TOKEN_OFFSET, None)
+                for chunk_hash in chunk_hashes
+            ]
+
     def get_token_ids(self, chunk_hashes: list[bytes]) -> list[tuple[int, ...]]:
         """Return the known token ids for each requested chunk hash.
 
@@ -602,7 +626,10 @@ class KeyDirectory(View):
         Returns:
             ``{"keys": [(key, last_access, access_count, [placement, ...]), ...],
             "bindings": [(chunk_hash, token_offset, token bytes), ...],
+            "binding_parents": [(chunk_hash, parent hash), ...],
             "l1_keys_by_instance": {instance_id: [key index, ...]}}``.
+            Parents ride in their own section, only for chunks that have
+            one, so a build that predates them still restores the rest.
             The blend index is derived, so it is absent. Missing keys are
             not captured: a restored chunk is claimed by the keys it still
             has until one of them leaves.
@@ -630,6 +657,11 @@ class KeyDirectory(View):
                     )
                     for chunk_hash, binding in self._token_bindings.items()
                 ],
+                "binding_parents": [
+                    (chunk_hash, binding.parent_hash)
+                    for chunk_hash, binding in self._token_bindings.items()
+                    if binding.parent_hash is not None
+                ],
                 "l1_keys_by_instance": {
                     instance_id: [positions[key] for key in l1_keys if key in positions]
                     for instance_id, l1_keys in self._l1_keys_by_instance.items()
@@ -655,6 +687,10 @@ class KeyDirectory(View):
             "list[tuple[object, float, int, list[object]]]", state["keys"]
         )
         bindings = cast("list[tuple[bytes, int, bytes]]", state["bindings"])
+        # Absent from checkpoints written before parent hashes were kept.
+        parents = dict(
+            cast("list[tuple[bytes, bytes]]", state.get("binding_parents", []))
+        )
         l1_by_instance = cast("Mapping[str, list[int]]", state["l1_keys_by_instance"])
         with self._lock:
             if self._directory or self._l1_keys_by_instance:
@@ -701,6 +737,7 @@ class KeyDirectory(View):
                 token_ids.flags.writeable = False
                 binding.token_ids = token_ids
                 binding.token_offset = token_offset
+                binding.parent_hash = parents.get(chunk_hash)
                 for held in binding.keys:
                     self._claim_binding(chunk_hash, binding, held)
             for instance_id, positions_ in l1_by_instance.items():
@@ -911,7 +948,14 @@ class KeyDirectory(View):
             self._blend_index.remove_chunk(binding.token_ids, chunk_hash)
         fresh_content = replaced or not binding.token_ids.size
         binding.token_ids = token_ids
-        binding.token_offset = entry.token_offset
+        # An emitter that did not report the offset does not erase a known one.
+        if entry.token_offset != UNKNOWN_TOKEN_OFFSET:
+            binding.token_offset = entry.token_offset
+        if entry.parent_hash_hex:
+            binding.parent_hash = bytes.fromhex(entry.parent_hash_hex)
+        elif entry.token_offset == 0:
+            binding.parent_hash = None
+        # Otherwise this emitter did not know the parent: keep the known one.
         if fresh_content:
             # Other namespaces' keys may have attached while the binding had
             # no content, so claim it for all of them. Steady-state stores
