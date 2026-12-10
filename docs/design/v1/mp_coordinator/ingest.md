@@ -172,7 +172,11 @@ Registration order is invocation order. Today: the key directory
 controller (per-salt usage and the LRU). The two are independent — the
 controller's own read-after-write ordering is internal to it (see
 [usage_and_eviction.md](usage_and_eviction.md)), not a property of
-registration order.
+registration order. The optional `L2Residency` view does depend on it: it
+reads tokens and lineage from the key directory, so the directory must
+apply each batch first, which holds because views register in class-name
+order; a test in `tests/v1/mp_coordinator/views/test_l2_residency.py`
+fails if a rename breaks it.
 
 ## Where the state is
 
