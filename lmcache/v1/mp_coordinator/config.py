@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 
 # First Party
 from lmcache.v1.common.logging import HTTP_LOG_LEVELS
+from lmcache.v1.common.utils import KVEventEncoder
 from lmcache.v1.multiprocess.config import DEFAULT_KAFKA_CACHE_EVENT_TOPIC
 
 
@@ -129,6 +130,12 @@ class MPCoordinatorConfig:
             does not affect it.
         http_access_log: Whether the HTTP server logs one line per request,
             including heartbeats and polled endpoints.
+        l2_residency_encoder: Wire encoder for the L2 residency publisher's
+            streams (``extra_config["l2_residency"]["publishers"]``), which
+            need one. Engine formats live in ``lmcache.integration``, which
+            this package does not import, so the caller supplies it:
+            ``lmcache coordinator --l2-residency-wire vllm`` passes
+            ``lmcache.integration.vllm.l2_residency_wire.encode_kv_event_batch``.
     """
 
     host: str = "127.0.0.1"
@@ -155,6 +162,7 @@ class MPCoordinatorConfig:
     )
     http_log_level: str = "info"
     http_access_log: bool = True
+    l2_residency_encoder: KVEventEncoder | None = None
 
     def __post_init__(self) -> None:
         """Validate timing parameters.

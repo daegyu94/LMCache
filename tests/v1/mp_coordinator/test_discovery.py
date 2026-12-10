@@ -72,6 +72,7 @@ class TestWhatIsFound:
 
         assert {type(c).__name__ for c in built} == {
             "FleetEvictionController",
+            "L2ResidencyPublisher",
             "PrefetchManager",
         }
 

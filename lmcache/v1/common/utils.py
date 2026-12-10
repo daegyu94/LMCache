@@ -7,7 +7,7 @@
 # callers keep working unchanged.
 # mypy: disable-error-code="union-attr,call-overload"
 # Standard
-from collections.abc import Hashable, Sequence
+from collections.abc import Callable, Hashable, Sequence
 from dataclasses import dataclass
 from typing import Optional, Union
 import hashlib
@@ -927,6 +927,10 @@ class CacheRemoveEvent:
 
 
 CacheEvent = CacheStoreEvent | CacheRemoveEvent
+
+# Turns one batch of block events into a router's wire payload: the events,
+# whether the batch first clears the reader's blocks, and the publisher id.
+KVEventEncoder = Callable[[Sequence[CacheEvent], bool, bytes], bytes]
 
 
 ##### NVTX annotation #####

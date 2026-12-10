@@ -55,6 +55,7 @@ def test_status_reports_every_section_of_a_fresh_coordinator():
     }
     assert status["controllers"] == {
         "FleetEvictionController": True,
+        "L2ResidencyPublisher": True,
         "PrefetchManager": True,
     }
     assert "KeyDirectory" in status["consumers"]

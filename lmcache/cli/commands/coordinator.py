@@ -173,6 +173,15 @@ class CoordinatorCommand(BaseCommand):
             ),
         )
         parser.add_argument(
+            "--l2-residency-wire",
+            choices=["vllm"],
+            default=None,
+            help=(
+                "Wire format of the shared-pool L2 residency streams "
+                '(extra_config "l2_residency" "publishers"), which need one.'
+            ),
+        )
+        parser.add_argument(
             "--metadata-path",
             type=str,
             default=None,
@@ -374,6 +383,15 @@ class CoordinatorCommand(BaseCommand):
         public_endpoints = _resolve_public_endpoints(args)
         if public_endpoints is not None:
             fields["public_endpoints"] = public_endpoints
+        if getattr(args, "l2_residency_wire", None) == "vllm":
+            # The CLI sits outside the module tree, so it may hand the
+            # coordinator an encoder from lmcache.integration.
+            # First Party
+            from lmcache.integration.vllm.l2_residency_wire import (
+                encode_kv_event_batch,
+            )
+
+            fields["l2_residency_encoder"] = encode_kv_event_batch
         extra_config = _parse_extra_config(args.extra_config)
         if extra_config is not None:
             fields["extra_config"] = extra_config

@@ -284,6 +284,11 @@ class L2Residency(View):
         """Whether this view derives residency."""
         return self._enabled
 
+    @property
+    def chunk_size(self) -> int:
+        """Tokens per exported chunk."""
+        return self._chunk_size
+
     def rebuild(self) -> None:
         """Load the key directory's current L2 chunks.
 

@@ -137,9 +137,36 @@ class TestCoordinatorCommandArguments:
         assert args.kafka_bootstrap_servers is None
         assert args.kafka_topic is None
         assert args.kafka_group_id is None
+        assert args.l2_residency_wire is None
 
 
 class TestCoordinatorCommandExecute:
+    def test_l2_residency_wire_hands_the_vllm_encoder_to_the_config(self, cmd, parser):
+        """--l2-residency-wire vllm sets the publisher's wire encoder."""
+        pytest.importorskip("vllm")
+        # First Party
+        from lmcache.integration.vllm.l2_residency_wire import encode_kv_event_batch
+        from lmcache.v1.mp_coordinator.config import MPCoordinatorConfig
+
+        args = parser.parse_args(["coordinator", "--l2-residency-wire", "vllm"])
+        captured = {}
+
+        def fake_create_app(config: MPCoordinatorConfig, http_authentication=None):
+            captured["config"] = config
+            return MagicMock()
+
+        with (
+            patch("uvicorn.run"),
+            patch("lmcache.v1.mp_coordinator.observability.init_coordinator_metrics"),
+            patch(
+                "lmcache.v1.mp_coordinator.app.create_app",
+                side_effect=fake_create_app,
+            ),
+        ):
+            cmd.execute(args)
+
+        assert captured["config"].l2_residency_encoder is encode_kv_event_batch
+
     def test_overrides_applied(self, cmd):
         """chunk_size/hash_algorithm/blend flags override the config."""
         # First Party
