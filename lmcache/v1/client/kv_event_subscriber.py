@@ -10,7 +10,6 @@ import threading
 # First Party
 from lmcache.v1.common.custom_types import (
     KV_EVENT_KIND_REMOVED,
-    KV_EVENT_MEDIUM_CPU,
     EventBinding,
     KVEventBatch,
     KVEventProfile,
@@ -44,14 +43,16 @@ class KVEventLedger:
 
     Chunks that share a prefix and differ later inside one LMCache chunk also
     share their leading engine blocks. Routers index single blocks, so a block
-    is announced with its first chunk and withdrawn with its last. The caller
-    serializes all calls.
+    is announced with its first chunk and withdrawn with its last. Each
+    medium (L1 ``CPU``, MP-local L2 ``STORAGE``) is counted on its own, since
+    a router keeps one placement per block and medium. The caller serializes
+    all calls.
     """
 
     def __init__(self) -> None:
-        self._chunks: set[EventBinding] = set()
-        # Number of announced chunks that contain each block.
-        self._blocks: dict[bytes | int, int] = {}
+        self._chunks: set[tuple[str, EventBinding]] = set()
+        # Number of announced chunks that contain each (medium, block).
+        self._blocks: dict[tuple[str, bytes | int], int] = {}
 
     def apply(self, record: KVEventRecord) -> list[CacheEvent]:
         """Apply one chunk record.
@@ -67,23 +68,27 @@ class KVEventLedger:
         """
         binding = record.binding
         hashes = binding.block_hashes
+        medium = record.medium
+        chunk = (medium, binding)
         if record.kind == KV_EVENT_KIND_REMOVED:
-            if binding not in self._chunks:
+            if chunk not in self._chunks:
                 return []
-            self._chunks.remove(binding)
+            self._chunks.remove(chunk)
             gone: list[int | bytes] = []
             for block in hashes:
-                self._blocks[block] -= 1
-                if not self._blocks[block]:
-                    del self._blocks[block]
+                self._blocks[medium, block] -= 1
+                if not self._blocks[medium, block]:
+                    del self._blocks[medium, block]
                     gone.append(block)
-            return [CacheRemoveEvent(gone, record.medium)] if gone else []
-        if binding in self._chunks:
+            return [CacheRemoveEvent(gone, medium)] if gone else []
+        if chunk in self._chunks:
             return []
-        self._chunks.add(binding)
-        new = [i for i, block in enumerate(hashes) if block not in self._blocks]
+        self._chunks.add(chunk)
+        new = [
+            i for i, block in enumerate(hashes) if (medium, block) not in self._blocks
+        ]
         for block in hashes:
-            self._blocks[block] = self._blocks.get(block, 0) + 1
+            self._blocks[medium, block] = self._blocks.get((medium, block), 0) + 1
         size = binding.profile.block_size
         events: list[CacheEvent] = []
         # Consecutive indexes keep a constant distance to their position.
@@ -112,13 +117,14 @@ class KVEventLedger:
         """Forget every chunk after a restart, event loss or disconnect.
 
         Returns:
-            One removal of all announced blocks, or an empty list.
+            One removal of all announced blocks per medium, or an empty list.
         """
-        events: list[CacheEvent] = (
-            [CacheRemoveEvent(list(self._blocks), KV_EVENT_MEDIUM_CPU)]
-            if self._blocks
-            else []
-        )
+        by_medium: dict[str, list[bytes | int]] = {}
+        for medium, block in self._blocks:
+            by_medium.setdefault(medium, []).append(block)
+        events: list[CacheEvent] = [
+            CacheRemoveEvent(blocks, medium) for medium, blocks in by_medium.items()
+        ]
         self._chunks.clear()
         self._blocks.clear()
         return events

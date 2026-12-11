@@ -557,11 +557,13 @@ TRANSFER_QUERY = "transfer_query"
 KV_EVENT_KIND_STORED = "stored"
 KV_EVENT_KIND_REMOVED = "removed"
 KV_EVENT_MEDIUM_CPU = "CPU"
+# MP-local L2 (adapters without ``shared``); routers read it as disk.
+KV_EVENT_MEDIUM_STORAGE = "STORAGE"
 
 
 @dataclass
 class KVEventRecord:
-    """Sequenced CPU cache change of one complete LMCache chunk.
+    """Sequenced CPU or MP-local L2 cache change of one complete LMCache chunk.
 
     ``binding`` holds the engine's own block identities; a removal repeats the
     ones its store announced. ``token_bytes`` holds a stored chunk's packed

@@ -14,6 +14,7 @@ from lmcache.v1.common.custom_types import (
     KV_EVENT_KIND_REMOVED,
     KV_EVENT_KIND_STORED,
     KV_EVENT_MEDIUM_CPU,
+    KV_EVENT_MEDIUM_STORAGE,
     EventBinding,
     IPCCacheServerKey,
     KVEventBatch,
@@ -278,9 +279,14 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
         self._discard_until_empty = False
         self._kv_event_unbound_stores = 0
         self._residency = CommittedKVResidency(ctx.layout_desc_registry)
-        # Latest Stored record of each announced chunk: a Removed repeats the
-        # identities that were published, whatever the chunk is bound to by then.
+        # MP-local L2 copies, owned per adapter type. Shared pools are
+        # readable by every server and are not this engine's to announce.
+        self._l2_residency = CommittedKVResidency(ctx.layout_desc_registry)
+        # Latest Stored record of each announced chunk, per medium: a Removed
+        # repeats the identities that were published, whatever the chunk is
+        # bound to by then.
         self._announced: dict[_ChunkKey, KVEventRecord] = {}
+        self._announced_l2: dict[_ChunkKey, KVEventRecord] = {}
         self._bound: dict[_ChunkKey, _BoundChunk] = {}
         self._pending_stores: dict[str, tuple[_ChunkKey, ...]] = {}
         # Scope's registered event profile, set by create from the
@@ -302,6 +308,8 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
             EventType.L1_WRITE_FINISHED,
             EventType.L1_WRITE_FINISHED_AND_READ_RESERVED,
             EventType.L1_KEYS_EVICTED,
+            EventType.L2_KEYS_STORED,
+            EventType.L2_KEYS_DELETED,
         ):
             self._ctx.event_bus.subscribe(event_type, self._record_kv_event)
         register_gauge(
@@ -681,35 +689,58 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
             self._bound[chunk] = _BoundChunk(*candidate)
 
     def _sync_announcement(self, chunk: _ChunkKey, wrote: bool = False) -> None:
-        """Publish the difference between a chunk's announcement and its state.
-
-        A chunk is announced while it is committed and bound, whichever came
-        first. A replaced binding withdraws the old identities first.
+        """Publish the difference between a chunk's announcements and its state.
 
         Args:
             chunk: The chunk whose residency or binding may have changed.
-            wrote: An L1 write just finished, so a Stored record that aged out
-                of the replay log is published again.
+            wrote: An L1 write just finished, so a CPU Stored record that aged
+                out of the replay log is published again.
         """
+        self._sync_medium(chunk, KV_EVENT_MEDIUM_CPU, wrote)
+        self._sync_medium(chunk, KV_EVENT_MEDIUM_STORAGE)
+
+    def _sync_medium(self, chunk: _ChunkKey, medium: str, wrote: bool = False) -> None:
+        """Publish one medium's difference between announcement and state.
+
+        A chunk is announced on a medium while it is committed there and
+        bound, whichever came first. A replaced binding withdraws the old
+        identities first.
+
+        Args:
+            chunk: The chunk whose residency or binding may have changed.
+            medium: ``CPU`` (L1) or ``STORAGE`` (MP-local L2).
+            wrote: A write to this medium just finished, so a Stored record
+                that aged out of the replay log is published again.
+        """
+        if medium == KV_EVENT_MEDIUM_CPU:
+            residency, announcements = self._residency, self._announced
+        else:
+            residency, announcements = self._l2_residency, self._announced_l2
         state = self._bound.get(chunk)
-        committed = self._residency.is_committed(chunk)
-        announced = self._announced.get(chunk)
+        committed = residency.is_committed(chunk)
+        announced = announcements.get(chunk)
         if announced is not None:
-            if committed and state is not None and announced.binding == state.binding:
+            # An L2 copy outlives its binding (collected with L1, so a later
+            # profile can rebind the chunk); the record keeps its identities.
+            if state is None:
+                current = medium == KV_EVENT_MEDIUM_STORAGE
+            else:
+                current = announced.binding == state.binding
+            if committed and current:
                 if not wrote or announced.seq >= self._kv_event_log[0].seq:
                     return
             else:
-                del self._announced[chunk]
+                del announcements[chunk]
                 self._append_kv_event(
-                    KV_EVENT_KIND_REMOVED, chunk, announced.binding, b""
+                    KV_EVENT_KIND_REMOVED, chunk, announced.binding, b"", medium
                 )
         if not committed:
             return
         if state is None:
             self._kv_event_unbound_stores += wrote
             return
-        self._announced[chunk] = self._append_kv_event(
-            KV_EVENT_KIND_STORED, chunk, state.binding, state.token_bytes
+        announcements[chunk] = self._append_kv_event(
+            KV_EVENT_KIND_STORED, chunk, state.binding, state.token_bytes, medium
         )
 
     def _append_kv_event(
@@ -718,12 +749,13 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
         chunk: _ChunkKey,
         binding: EventBinding,
         token_bytes: bytes,
+        medium: str,
     ) -> KVEventRecord:
         """Append a sequenced record while holding the event lock."""
         record = KVEventRecord(
             seq=self._kv_event_next_seq,
             kind=kind,
-            medium=KV_EVENT_MEDIUM_CPU,
+            medium=medium,
             model_name=chunk[0],
             world_size=chunk[1],
             binding=binding,
@@ -742,10 +774,12 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
                 self._kv_event_dropped = dropped
                 self._kv_event_lost_markers += 1
                 self._residency.clear()
+                self._l2_residency.clear()
                 self._bound.clear()
                 self._pending_stores.clear()
                 self._lookup_candidates.clear()
                 self._announced.clear()
+                self._announced_l2.clear()
                 # Skipping a sequence number leaves every earlier cursor behind
                 # the log, which read_kv_events reports as loss.
                 self._kv_event_log.clear()
@@ -792,6 +826,12 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
                         self._lookup_candidates.popitem(last=False)
                 return
             keys: list[ObjectKey] = event.metadata["keys"]
+            if event.event_type in (
+                EventType.L2_KEYS_STORED,
+                EventType.L2_KEYS_DELETED,
+            ):
+                self._record_l2(event, keys)
+                return
             l1_tag: str = event.metadata["l1_tag"]
             evicted = event.event_type == EventType.L1_KEYS_EVICTED
             # Ordered and distinct: a batch names a chunk once per rank and group.
@@ -808,3 +848,21 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget):
                 else:
                     self._promote_candidate(chunk)
                 self._sync_announcement(chunk, wrote=not evicted)
+
+    def _record_l2(self, event: Event, keys: list[ObjectKey]) -> None:
+        """Apply an MP-local L2 store or delete while holding the lock."""
+        if event.metadata["shared"]:
+            return
+        backend: str = event.metadata["backend"]
+        deleted = event.event_type == EventType.L2_KEYS_DELETED
+        chunks: dict[_ChunkKey, None] = {}
+        for key in keys:
+            if deleted:
+                self._l2_residency.evict(key, backend)
+            else:
+                self._l2_residency.commit(key, backend)
+            chunks[_chunk_key(key)] = None
+        for chunk in chunks:
+            self._sync_medium(chunk, KV_EVENT_MEDIUM_STORAGE, wrote=not deleted)
+            if deleted:
+                self._collect_binding(chunk)
