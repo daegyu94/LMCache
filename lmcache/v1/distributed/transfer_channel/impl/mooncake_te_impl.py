@@ -832,10 +832,17 @@ def create_mooncake_te_transfer_channel_context(
         l1_memory_desc: Describes the L1 memory region to register.
         listen_url: ``host:port`` this peer's server binds to.
         advertise_url: ``host:port`` this peer advertises as its identity.
+        **kwargs: Other transfer-channel options. A nonzero
+            ``small_transfer_bytes`` is rejected; the rest are ignored.
 
     Returns:
         A new ``MooncakeTeTransferChannelContext`` instance.
+
+    Raises:
+        ValueError: If a nonzero ``small_transfer_bytes`` is requested.
     """
+    if kwargs.get("small_transfer_bytes"):
+        raise ValueError("small_transfer_bytes is not supported by mooncake_te")
     # logger.info(l1_memory_desc, listen_url, advertise_url, kwargs.get("backends"))
     return MooncakeTeTransferChannelContext(
         l1_memory_desc=l1_memory_desc,

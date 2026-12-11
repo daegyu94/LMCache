@@ -101,6 +101,13 @@ P2P is enabled per server by the ``--p2p-advertise-url`` flag. The relevant
    * - ``--p2p-store-timeout SECONDS``
      - Deadline for a store into a peer before it counts as a failure
        (default ``30``). Only used with ``--enable-p2p-write``.
+   * - ``--p2p-small-transfer-bytes BYTES``
+     - Peer transfers of at most ``BYTES`` go on a separate transfer lane
+       (default ``0``, off). Use it when one peer serves both short and long
+       prefixes: without it, a short read can wait behind a long read to the
+       same peer. Set it above the KV size of the short prefixes you want to
+       protect, and well below that of the long ones. Supported by the
+       ``nixl`` transfer engine with UCX.
 
 P2P also reuses the coordinator connection flags (``--coordinator-url``,
 ``--coordinator-advertise-ip``, ``--coordinator-heartbeat-interval``); the

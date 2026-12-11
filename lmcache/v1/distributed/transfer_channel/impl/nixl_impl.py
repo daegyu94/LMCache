@@ -2,6 +2,8 @@
 """Nixl-backed implementation of the transfer channel abstraction."""
 
 # Standard
+from concurrent.futures import ThreadPoolExecutor
+from types import ModuleType
 from typing import TYPE_CHECKING, Optional, Union
 import importlib
 import itertools
@@ -32,7 +34,10 @@ from lmcache.v1.distributed.transfer_channel.factory import (
 
 if TYPE_CHECKING:
     # Third Party
-    from nixl._api import nixl_agent, nixl_agent_config, nixl_prepped_dlist_handle
+    from nixl._api import (
+        nixl_prepped_dlist_handle,
+        nixl_xfer_handle,
+    )
     from nixl._bindings import nixlRegDList
 
 logger = init_logger(__name__)
@@ -46,13 +51,12 @@ _HANDSHAKE_TIMEOUT_MS = 60_000
 ############################################################
 # Helper functions
 ############################################################
-def _load_nixl() -> tuple["nixl_agent", "nixl_agent_config"]:
-    """Import the nixl Python bindings, tolerating the cuXX-suffixed packages."""
+def _load_nixl() -> ModuleType:
+    """Import the nixl Python API module, tolerating the cuXX-suffixed packages."""
     last_err: Optional[Exception] = None
     for modname in ("nixl._api", "nixl_cu12._api", "nixl_cu13._api"):
         try:
-            mod = importlib.import_module(modname)
-            return mod.nixl_agent, mod.nixl_agent_config
+            return importlib.import_module(modname)
         except ImportError as err:  # noqa: PERF203
             last_err = err
     raise RuntimeError(
@@ -273,14 +277,27 @@ class NixlTransferChannelClient(TransferChannelClient):
         remote_idx = self._ctx.addresses_to_indices(remote_addresses)
 
         agent = self._ctx.agent
-        handle = agent.make_prepped_xfer(
-            operation,
-            self._ctx.local_handles[local_region],
-            local_idx,
-            self._remote_handle,
-            remote_idx,
-        )
-        agent.transfer(handle)
+
+        def post() -> "nixl_xfer_handle":
+            handle = agent.make_prepped_xfer(
+                operation,
+                self._ctx.local_handles[local_region],
+                local_idx,
+                self._remote_handle,
+                remote_idx,
+            )
+            agent.transfer(handle)
+            return handle
+
+        lanes = self._ctx.transfer_lanes
+        if lanes is None:
+            handle = post()
+        else:
+            small = (
+                sum(a.size for a in remote_addresses) <= self._ctx.small_transfer_bytes
+            )
+            lane = lanes[1] if small else lanes[0]
+            handle = lane.submit(post).result()
 
         with self._lock:
             task_id = self._task_counter
@@ -392,6 +409,7 @@ class NixlTransferChannelContext(TransferChannelContext):
         listen_url: str,
         advertise_url: str,
         backends: Optional[list[str]] = None,
+        small_transfer_bytes: int = 0,
     ) -> None:
         """
         Creates the transfer channel context using nixl.
@@ -401,8 +419,16 @@ class NixlTransferChannelContext(TransferChannelContext):
             listen_url: The URL to listen on for incoming connections.
             advertise_url: The URL to advertise to peers for them to connect to us.
             backends: Optional list of nixl backends to use (e.g., ["UCX"])
+            small_transfer_bytes: Transfers of at most this many bytes are
+                posted on a separate UCX worker, so they do not queue behind
+                larger transfers to the same peer. 0 disables the split.
+                Only the UCX backend supports it.
+
+        Raises:
+            ValueError: If ``small_transfer_bytes`` is negative, or positive
+                without the UCX backend.
         """
-        nixl_agent, nixl_agent_config = _load_nixl()
+        nixl_api = _load_nixl()
 
         self._l1_memory_desc = l1_memory_desc
         self._align = l1_memory_desc.align_bytes
@@ -410,8 +436,43 @@ class NixlTransferChannelContext(TransferChannelContext):
         self.advertise_url = advertise_url
         backends = backends if backends else ["UCX"]
 
+        if small_transfer_bytes < 0:
+            raise ValueError(
+                f"small_transfer_bytes must be >= 0, got {small_transfer_bytes}"
+            )
+        if small_transfer_bytes and backends != ["UCX"]:
+            raise ValueError(
+                f"small_transfer_bytes needs the UCX backend alone, got {backends}"
+            )
+
         self.agent_name = str(uuid.uuid4())
-        self.agent = nixl_agent(self.agent_name, nixl_agent_config(backends=backends))
+        self.small_transfer_bytes = small_transfer_bytes
+        self.transfer_lanes: tuple[ThreadPoolExecutor, ThreadPoolExecutor] | None
+        if small_transfer_bytes:
+            # The UCX backend binds each posting thread to one of its workers
+            # (each with its own endpoints and QPs) in round-robin order. Only
+            # these two threads post, so bulk and small transfers always land
+            # on different workers and a small read never waits behind a bulk
+            # read in the same QP.
+            # Completions are polled from the caller's thread while the lanes
+            # post, so the agent and its UCX workers must be multi-thread safe.
+            self.agent = nixl_api.nixl_agent(
+                self.agent_name,
+                nixl_api.nixl_agent_config(
+                    backends=[],
+                    sync_mode=nixl_api.nixl_thread_sync_t.NIXL_THREAD_SYNC_RW,
+                ),
+            )
+            self.agent.create_backend("UCX", {"num_workers": "2"})
+            self.transfer_lanes = (
+                ThreadPoolExecutor(1, thread_name_prefix="nixl-bulk-lane"),
+                ThreadPoolExecutor(1, thread_name_prefix="nixl-small-lane"),
+            )
+        else:
+            self.agent = nixl_api.nixl_agent(
+                self.agent_name, nixl_api.nixl_agent_config(backends=backends)
+            )
+            self.transfer_lanes = None
 
         # Local regions by id. L1 is registered first and is the only one
         # peers see.
@@ -626,6 +687,10 @@ class NixlTransferChannelContext(TransferChannelContext):
     # Cleanup
     ############################################################
     def close(self) -> None:
+        # Finish queued posts before their clients' remote handles go away.
+        if self.transfer_lanes is not None:
+            for lane in self.transfer_lanes:
+                lane.shutdown(wait=True)
         with self._lock:
             server = self._server
             clients = list(self._clients.values())
@@ -739,7 +804,8 @@ def create_nixl_transfer_channel_context(
         listen_url: ``host:port`` this peer's server binds to.
         advertise_url: ``host:port`` this peer advertises as its identity.
         **kwargs: Accepts ``backends`` (an optional list of nixl backends,
-            e.g. ``["UCX"]``).
+            e.g. ``["UCX"]``) and ``small_transfer_bytes`` (see
+            :class:`NixlTransferChannelContext`).
 
     Returns:
         A new ``NixlTransferChannelContext`` instance.
@@ -749,6 +815,7 @@ def create_nixl_transfer_channel_context(
         listen_url=listen_url,
         advertise_url=advertise_url,
         backends=kwargs.get("backends"),
+        small_transfer_bytes=kwargs.get("small_transfer_bytes", 0),
     )
 
 

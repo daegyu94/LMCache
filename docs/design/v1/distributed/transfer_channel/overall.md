@@ -207,6 +207,25 @@ points:
   url or a blocked port therefore raises a clear `TimeoutError` instead of
   hanging forever. The server's `_serve_loop` polls with a 1 s timeout so it can
   observe shutdown.
+- **Small-transfer lane (opt-in).** By default all transfers to a peer use one
+  UCX worker, so one endpoint and one QP. The NIC serves a QP in order, so a
+  small read posted after a large one waits for the large one to finish. With
+  `small_transfer_bytes > 0` (`--p2p-small-transfer-bytes`), the context creates
+  the UCX backend with `num_workers=2` and posts every transfer from one of two
+  single-thread executors: a bulk lane, and a small lane for transfers of at
+  most `small_transfer_bytes`. The UCX backend binds each posting thread to a
+  worker in round-robin order (`getSharedWorkerId`), and only these two threads
+  post, so the two lanes always use different workers. Reads and writes are
+  routed the same way. The agent uses `NIXL_THREAD_SYNC_RW` in this mode,
+  because completions are polled from the caller's thread while the lanes post. The NIXL Python API has
+  no per-transfer worker argument, which is why the lanes are threads. Posting
+  goes through a thread hop, which adds a little latency to every transfer;
+  completion polling is unchanged.
+
+  ```text
+  caller ── submit_read(16 MB) ─▶ small lane thread ─▶ UCX worker x ─▶ QP x
+         └─ submit_read(512 MB) ▶ bulk lane thread  ─▶ UCX worker y ─▶ QP y
+  ```
 
 ## Extending: add a new transfer channel implementation
 

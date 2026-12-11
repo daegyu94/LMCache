@@ -453,6 +453,12 @@ is set, which additionally requires a coordinator URL via
    * - ``--p2p-store-timeout``
      - ``30.0``
      - Seconds before a store into a peer counts as a failure.
+   * - ``--p2p-small-transfer-bytes``
+     - ``0``
+     - Peer transfers of at most this many bytes use a separate transfer
+       lane, so they do not queue behind larger transfers to the same peer.
+       ``0`` disables the lane. Supported by the ``nixl`` transfer engine with
+       UCX. See :doc:`p2p`.
 
 L1 Memory Manager
 ------------------

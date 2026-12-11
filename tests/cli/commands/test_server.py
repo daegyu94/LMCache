@@ -137,6 +137,23 @@ class TestServerCommandArguments:
         assert config.enable_write is False
         assert config.write_l1_usage_threshold == 0.7
         assert config.store_timeout == 30.0
+        assert config.small_transfer_bytes == 0
+
+    def test_p2p_small_transfer_bytes_reaches_the_p2p_config(self, parser):
+        args = parser.parse_args(
+            [
+                "server",
+                "--l1-size-gb",
+                "4",
+                "--eviction-policy",
+                "LRU",
+                "--p2p-advertise-url",
+                "10.0.0.1:8700",
+                "--p2p-small-transfer-bytes",
+                "33554432",
+            ]
+        )
+        assert parse_args_to_p2p_config(args).small_transfer_bytes == 33554432
 
     def test_mp_server_args_registered(self, parser):
         args = parser.parse_args(

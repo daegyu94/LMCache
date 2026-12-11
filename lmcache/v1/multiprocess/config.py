@@ -271,12 +271,18 @@ class P2PConfig:
     """Used fraction of the local DRAM L1 at which newly written objects are
     stored into a peer instead of staying local, in (0, 1]."""
 
+    small_transfer_bytes: int = 0
+    """Peer transfers of at most this many bytes use a separate transfer lane,
+    so they do not wait behind larger transfers to the same peer. 0 disables
+    the lane. Needs a transfer engine that supports it (nixl with UCX)."""
+
     def __post_init__(self) -> None:
         """Validate the write settings.
 
         Raises:
-            ValueError: If the store timeout is not positive or the usage
-                threshold is outside (0, 1].
+            ValueError: If the store timeout is not positive, the usage
+                threshold is outside (0, 1], or the small transfer size is
+                negative.
         """
         if self.store_timeout <= 0:
             raise ValueError(f"P2P store timeout must be > 0, got {self.store_timeout}")
@@ -284,6 +290,11 @@ class P2PConfig:
             raise ValueError(
                 "P2P write L1 usage threshold must be in (0, 1], got "
                 f"{self.write_l1_usage_threshold}"
+            )
+        if self.small_transfer_bytes < 0:
+            raise ValueError(
+                "P2P small transfer bytes must be >= 0, got "
+                f"{self.small_transfer_bytes}"
             )
 
     @property
@@ -819,6 +830,15 @@ def add_p2p_args(
         default=30.0,
         help="Seconds before a store into a peer counts as a failure. Default is 30.",
     )
+    group.add_argument(
+        "--p2p-small-transfer-bytes",
+        type=int,
+        default=0,
+        help="Peer transfers of at most this many bytes use a separate "
+        "transfer lane so they do not queue behind larger transfers to the "
+        "same peer. 0 (default) disables the lane. Supported by the nixl "
+        "transfer engine with UCX.",
+    )
     return parser
 
 
@@ -843,6 +863,7 @@ def parse_args_to_p2p_config(
         enable_write=getattr(args, "enable_p2p_write", False),
         store_timeout=getattr(args, "p2p_store_timeout", 30.0),
         write_l1_usage_threshold=getattr(args, "p2p_write_l1_usage_threshold", 0.7),
+        small_transfer_bytes=getattr(args, "p2p_small_transfer_bytes", 0),
     )
 
 
