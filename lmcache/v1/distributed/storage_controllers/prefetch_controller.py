@@ -405,6 +405,7 @@ def _build_request(
         lock_mode=spec.lock_mode,
         allowed_l1_memory_tags=spec.allowed_l1_memory_tags,
         allowed_l2_memory_tags=spec.allowed_l2_memory_tags,
+        priority=spec.priority,
     )
 
 
@@ -471,6 +472,8 @@ class InFlightPrefetchRequest:
     # to use; None allows all (immutable)
     allowed_l1_memory_tags: frozenset[MemoryTags] | None
     allowed_l2_memory_tags: frozenset[MemoryTags] | None
+
+    priority: PrefetchPriority = PrefetchPriority.NORMAL
 
     # The locked and reserved keys during the prefetch lifecycle.
     key_states: PrefetchKeyState = field(default_factory=PrefetchKeyState)
@@ -655,6 +658,14 @@ class PrefetchController(StorageControllerInterface):
         self._high_priority_queue: deque[tuple[PrefetchRequestId, PrefetchTaskSpec]] = (
             deque()
         )
+        # PEER requests: drained each pass, they never wait (see PrefetchPriority).
+        self._peer_queue: deque[tuple[PrefetchRequestId, PrefetchTaskSpec]] = deque()
+        # At most one PEER request loads at a time: while it loads it holds L1
+        # budget that local requests then wait for.
+        self._peer_in_flight: set[PrefetchRequestId] = set()
+        # PEER requests answered from L1 alone because they could not load
+        # from L2 at once; written by the prefetch thread only.
+        self._peer_l1_only_count = 0
 
         # Thread-safe submission queue (external -> background)
         self._submission_lock = threading.Lock()
@@ -763,10 +774,7 @@ class PrefetchController(StorageControllerInterface):
 
         allows_no_l2 = spec.allowed_l2_memory_tags == frozenset()
         if allows_no_l2 or not self._l2_adapters:
-            request = _build_request(request_id, spec)
-            self._lock_l1_keys(request)
-            self._plan_load(request, {})
-            self._finish_request(request)
+            self._serve_from_l1_only(_build_request(request_id, spec))
             return request_id
 
         with self._submission_lock:
@@ -866,6 +874,7 @@ class PrefetchController(StorageControllerInterface):
             "num_l2_adapters": len(self._l2_adapters),
             "num_active_adapters": len(self._l2_adapters) - len(self._draining),
             "num_draining_adapters": len(self._draining),
+            "peer_l1_only_count": self._peer_l1_only_count,
         }
 
     def get_adapter_state_observations(
@@ -1206,13 +1215,15 @@ class PrefetchController(StorageControllerInterface):
     # =========================================================================
 
     def _drain_submission_queue(self) -> None:
-        """Move items from the thread-safe submission queue to the pending
-        and high-priority queues."""
+        """Move items from the thread-safe submission queue to the peer,
+        high-priority and pending queues."""
         with self._submission_lock:
             items = self._submission_queue
             self._submission_queue = []
         for item in items:
-            if item[1].priority == PrefetchPriority.HIGH:
+            if item[1].priority == PrefetchPriority.PEER:
+                self._peer_queue.append(item)
+            elif item[1].priority == PrefetchPriority.HIGH:
                 self._high_priority_queue.append(item)
             else:
                 self._pending_queue.append(item)
@@ -1222,21 +1233,71 @@ class PrefetchController(StorageControllerInterface):
         ``_can_admit_new_prefetch``): ``HIGH`` priority first, in arrival
         order, then ``NORMAL`` ones, none of which starts while a ``HIGH`` one
         waits.
+
+        ``PEER`` requests are handled first and never wait: one starts like
+        the others only when no other request waits, no other ``PEER``
+        request is in flight and L1 strictly admits it (without the idle
+        exception); otherwise it is answered from L1 alone at once.
         """
+        while self._peer_queue:
+            request_id, spec = self._peer_queue.popleft()
+            if (
+                self._peer_in_flight
+                or self._high_priority_queue
+                or self._pending_queue
+                or not self._can_admit_new_prefetch(spec, strict=True)
+            ):
+                self._peer_l1_only_count += 1
+                request = _build_request(request_id, spec)
+                try:
+                    self._serve_from_l1_only(request)
+                except Exception:
+                    # The peer must get an answer; it gets a miss.
+                    logger.exception(
+                        "Failed serving PEER request %d from L1; aborting it",
+                        request_id,
+                    )
+                    self._abort_request(request)
+                continue
+            self._start_queued_request(request_id, spec)
+            if request_id in self._in_flight_requests:
+                self._peer_in_flight.add(request_id)
         while self._high_priority_queue or self._pending_queue:
             queue = self._high_priority_queue or self._pending_queue
             if not self._can_admit_new_prefetch(queue[0][1]):
                 return
             request_id, spec = queue.popleft()
-            try:
-                self._start_lookup_phase(request_id, spec)
-            except Exception:
-                logger.exception("Failed starting prefetch request %d", request_id)
-                request = self._in_flight_requests.get(request_id)
-                if request is not None:
-                    self._abort_request(request)
+            self._start_queued_request(request_id, spec)
 
-    def _can_admit_new_prefetch(self, spec: PrefetchTaskSpec) -> bool:
+    def _start_queued_request(
+        self, request_id: PrefetchRequestId, spec: PrefetchTaskSpec
+    ) -> None:
+        """Start the lookup phase of an admitted request; abort it if that
+        fails."""
+        try:
+            self._start_lookup_phase(request_id, spec)
+        except Exception:
+            logger.exception("Failed starting prefetch request %d", request_id)
+            request = self._in_flight_requests.get(request_id)
+            if request is not None:
+                self._abort_request(request)
+
+    def _serve_from_l1_only(self, request: InFlightPrefetchRequest) -> None:
+        """Answer a request from its L1 hits alone, without touching L2.
+
+        Args:
+            request: The request, not registered in the in-flight table.
+
+        Raises:
+            Exception: Whatever locking, planning or finishing raises.
+        """
+        self._lock_l1_keys(request)
+        self._plan_load(request, {})
+        self._finish_request(request)
+
+    def _can_admit_new_prefetch(
+        self, spec: PrefetchTaskSpec, *, strict: bool = False
+    ) -> bool:
         """Return whether the pending request ``spec`` may start now.
 
         The request can be admitted when both of the following conditions
@@ -1246,12 +1307,14 @@ class PrefetchController(StorageControllerInterface):
            <= ``inflight_watermark`` * capacity.
         2. free bytes - lookup bytes >= request bytes.
 
-        With no request in flight and no prefetch-locked bytes, ``spec`` is admitted
-        regardless, so a request that can never fit does not block the
-        queue.
+        With no request in flight and no prefetch-locked bytes, ``spec`` is
+        admitted regardless unless ``strict`` is set, so a queued request that
+        can never fit does not block the queue.
 
         Args:
             spec: The request at the head of the pending queue.
+            strict: If True, skip the idle exception and always enforce both
+                checks.
 
         Returns:
             True if ``spec`` may start.
@@ -1276,7 +1339,7 @@ class PrefetchController(StorageControllerInterface):
             locked_bytes = max(
                 0, l1_manager.get_prefetch_locked_bytes() - spec.held_bytes
             )
-            if idle and locked_bytes == 0:
+            if not strict and idle and locked_bytes == 0:
                 continue  # nothing of prefetch's to wait for in this L1
             held_bytes = (
                 l1_manager.get_staging_memory_usage() + lookup_bytes + locked_bytes
@@ -1359,7 +1422,6 @@ class PrefetchController(StorageControllerInterface):
             Locks are taken regardless of the lock mode; under ``NO_LOCK``
             they are released when the request finishes.
         """
-        flattened_keys = request.get_flattened_keys()
         num_rows = len(request.key_groups)
         num_cols = len(request.key_groups[0].keys)
         completed = False
@@ -1369,28 +1431,36 @@ class PrefetchController(StorageControllerInterface):
                     l1_manager.get_memory_tags(), request.allowed_l1_memory_tags
                 ):
                     continue
-                result = {
-                    key: reserved
-                    for row in request.key_groups
-                    for key, reserved in l1_manager.reserve_read(
-                        row.keys, row.num_kv_readers
-                    ).items()
-                }
-                res_bitmap = Bitmap(len(flattened_keys))
-                locked_keys: list[ObjectKey] = []
-                for i, key in enumerate(flattened_keys):
-                    error, _obj = result[key]
-                    if error != L1Error.SUCCESS:
-                        continue
-                    res_bitmap.set(i)
-                    locked_keys.append(key)
-                # Hits stay pinned for the request until it is consumed, like
-                # loads from L2, so they count against the watermark too.
-                if locked_keys:
-                    l1_manager.track_prefetch_locked(locked_keys)
-                l1_found_bitmap = _scatter_bitmaps_full_global(
-                    res_bitmap, num_rows, num_cols
-                )
+                l1_found_bitmap = Bitmap2D.zeros(num_rows, num_cols)
+                locked_by_row: list[tuple[list[ObjectKey], int]] = []
+                try:
+                    for row_idx, row in enumerate(request.key_groups):
+                        row_result = l1_manager.reserve_read(
+                            row.keys, row.num_kv_readers
+                        )
+                        row_locked: list[ObjectKey] = []
+                        for col_idx, key in enumerate(row.keys):
+                            error, _obj = row_result[key]
+                            if error != L1Error.SUCCESS:
+                                continue
+                            l1_found_bitmap[row_idx].set(col_idx)
+                            row_locked.append(key)
+                        if row_locked:
+                            locked_by_row.append((row_locked, row.num_kv_readers))
+                    # Hits stay pinned for the request until it is consumed,
+                    # like loads from L2, so they count against the watermark
+                    # too.
+                    locked_keys = [
+                        key for row_locked, _ in locked_by_row for key in row_locked
+                    ]
+                    if locked_keys:
+                        l1_manager.track_prefetch_locked(locked_keys)
+                except Exception:
+                    # Release locks taken for earlier rows before re-raising,
+                    # since l1_locked_keys[l1_idx] is not recorded yet.
+                    for row_locked, read_locks in locked_by_row:
+                        l1_manager.finish_read(row_locked, read_locks=read_locks)
+                    raise
                 request.key_states.l1_locked_keys[l1_idx] = l1_found_bitmap
                 request.found_cells += l1_found_bitmap
             completed = True
@@ -1640,8 +1710,13 @@ class PrefetchController(StorageControllerInterface):
             - Object key -> whether the key need to retain in L1 after L1-L0 retrieve
 
         Note:
-            Under ``NO_LOCK`` every key is retained; otherwise the policy
-            decides per (L1 manager, L2 adapter) pair.
+            Under ``NO_LOCK`` every key is retained. Otherwise, ``PEER``
+            requests never retain loaded keys (marked temporary so they leave
+            L1 once read): a peer reads them once over the network and keeps
+            its own copy, so retaining them would let remote scans push the
+            holder's own working set out of L1 and keep L1 too full for the
+            next peer load. For all other requests, the policy decides per
+            (L1 manager, L2 adapter) pair.
         """
         cells_by_l1: dict[int, Bitmap2D] = {}
         retain: dict[ObjectKey, bool] = {}
@@ -1650,6 +1725,9 @@ class PrefetchController(StorageControllerInterface):
             keys = _gather_keys(request.key_groups, planned)
             if request.lock_mode == PrefetchLockMode.NO_LOCK:
                 retention = [True] * len(keys)
+            elif request.priority == PrefetchPriority.PEER:
+                # The peer keeps its own copy (see the Note above).
+                retention = [False] * len(keys)
             else:
                 retention = self._policy.plan_l1_retention(
                     keys,
@@ -1913,14 +1991,21 @@ class PrefetchController(StorageControllerInterface):
     def _retire_request(self, request: InFlightPrefetchRequest) -> None:
         """Remove a finished request from the in-flight table."""
         self._in_flight_requests.pop(request.request_id, None)
+        self._peer_in_flight.discard(request.request_id)
 
     def _release_all_locks(self, request: InFlightPrefetchRequest) -> None:
         """Return every lock and buffer the request's key states record.
 
-        L2 read locks are returned, reserved L1 staging buffers are deleted,
-        and L1 read locks are released. Outstanding adapter tasks are left
-        to complete on their own.
+        Loads in flight are aborted first, so an adapter can keep the
+        buffers and the source its transfer may still touch safe. Then L2
+        read locks are returned, reserved L1 staging buffers are deleted, and
+        L1 read locks are released. Outstanding lookup tasks are left to
+        complete on their own.
         """
+        for l2_idx, task_id in request.inflight_load_tasks.items():
+            if l2_idx in self._l2_adapters:
+                self._l2_adapters[l2_idx].abort_load_task(task_id)
+        request.inflight_load_tasks.clear()
         states = request.key_states
         tag = _get_prefetch_write_tag(request.request_id)
         for l2_idx, cells in states.l2_locked_keys.items():

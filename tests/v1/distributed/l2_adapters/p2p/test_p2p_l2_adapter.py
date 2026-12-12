@@ -1604,6 +1604,129 @@ def test_quarantined_bytes_logging_status_and_gauge() -> None:
     ), l1_info_msgs
 
 
+def test_timed_out_load_withholds_peer_unlock_for_its_keys() -> None:
+    """Timed-out load keys are not unlocked on the peer; succeeded ones are."""
+    timed_out_key = _key(0)
+    ok_key = _key(1)
+    addresses = [
+        TransferChannelAddress(offset=100, size=10),
+        TransferChannelAddress(offset=200, size=10),
+    ]
+    # The successful load is polled at once, well inside the deadline.
+    with _adapter(load_timeout_s=0.5) as (
+        adapter,
+        req_client,
+        _tc_ctx,
+        tc_client,
+        _notifier,
+    ):
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=7)
+        req_client.p2p_query_lookup_results.return_value = _FakeFuture(value=addresses)
+        lookup_id = adapter.submit_lookup_and_lock_task(
+            [timed_out_key, ok_key], {0: _LAYOUT}
+        )
+        lookup_bitmap = adapter.query_lookup_and_lock_result(lookup_id)
+        assert lookup_bitmap is not None and lookup_bitmap.popcount() == 2
+
+        tc_client.submit_read.side_effect = [1, 2]
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True]
+        )
+        ok_task = adapter.submit_load_task(
+            [ok_key], [MagicMock(shm_offset=1000, shm_byte_length=10)]
+        )
+        ok_bitmap = adapter.query_load_result(ok_task)
+        assert ok_bitmap is not None and ok_bitmap.test(0) is True
+
+        timed_out_task = adapter.submit_load_task(
+            [timed_out_key], [MagicMock(shm_offset=2000, shm_byte_length=10)]
+        )
+        time.sleep(0.6)
+        timed_out_bitmap = adapter.query_load_result(timed_out_task)
+        assert timed_out_bitmap is not None and timed_out_bitmap.popcount() == 0
+
+        adapter.submit_unlock([timed_out_key, ok_key])
+        req_client.p2p_unlock_objects.assert_called_once_with([ok_key])
+
+
+def test_aborting_one_of_two_loads_of_a_key_keeps_the_other() -> None:
+    """Two lookups lock a key and both load it; aborting the later load
+    quarantines its buffers and withholds its unlock, while the earlier load
+    completes and its unlock goes out."""
+    key = _key(0)
+    address = [TransferChannelAddress(offset=100, size=10)]
+    with _adapter() as (adapter, req_client, _tc_ctx, tc_client, _notifier):
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=7)
+        req_client.p2p_query_lookup_results.return_value = _FakeFuture(value=address)
+        for _ in range(2):
+            lookup_id = adapter.submit_lookup_and_lock_task([key], {0: _LAYOUT})
+            assert adapter.query_lookup_and_lock_result(lookup_id).popcount() == 1
+
+        tc_client.submit_read.side_effect = [1, 2]
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=False, succeeded_mask=[]
+        )
+        first = adapter.submit_load_task(
+            [key], [MagicMock(shm_offset=1000, shm_byte_length=10)]
+        )
+        later = adapter.submit_load_task(
+            [key], [MagicMock(shm_offset=2000, shm_byte_length=10)]
+        )
+
+        adapter.abort_load_task(later)
+        adapter.submit_unlock([key])
+        req_client.p2p_unlock_objects.assert_not_called()
+        assert adapter.report_status()["quarantined_object_count"] == 1
+        assert adapter.report_status()["in_flight_loads"] == 1
+
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True]
+        )
+        result = adapter.query_load_result(first)
+        assert result is not None and result.test(0) is True
+        adapter.submit_unlock([key])
+        req_client.p2p_unlock_objects.assert_called_once_with([key])
+
+
+def test_undrained_load_withholds_peer_unlock_only_for_undrained_keys() -> None:
+    """Undrained load keys stay locked on the peer while drained ones unlock."""
+    undrained_key = _key(0)
+    drained_key = _key(1)
+    addresses = [
+        TransferChannelAddress(offset=100, size=10),
+        TransferChannelAddress(offset=200, size=10),
+    ]
+    with _adapter() as (adapter, req_client, _tc_ctx, tc_client, _notifier):
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=7)
+        req_client.p2p_query_lookup_results.return_value = _FakeFuture(value=addresses)
+        lookup_id = adapter.submit_lookup_and_lock_task(
+            [undrained_key, drained_key], {0: _LAYOUT}
+        )
+        lookup_bitmap = adapter.query_lookup_and_lock_result(lookup_id)
+        assert lookup_bitmap is not None and lookup_bitmap.popcount() == 2
+
+        tc_client.submit_read.return_value = 1
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True,
+            succeeded_mask=[False, True],
+            undrained_mask=[True, False],
+        )
+        task_id = adapter.submit_load_task(
+            [undrained_key, drained_key],
+            [
+                MagicMock(shm_offset=1000, shm_byte_length=10),
+                MagicMock(shm_offset=2000, shm_byte_length=10),
+            ],
+        )
+        bitmap = adapter.query_load_result(task_id)
+        assert bitmap is not None
+        assert bitmap.test(0) is False
+        assert bitmap.test(1) is True
+
+        adapter.submit_unlock([undrained_key, drained_key])
+        req_client.p2p_unlock_objects.assert_called_once_with([drained_key])
+
+
 def test_unlock_keeps_the_address_another_lookup_of_the_key_loads_from():
     """Two lookups hit one key; after the first unlock the second still loads."""
     key = _key(0)

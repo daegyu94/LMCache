@@ -286,10 +286,23 @@ class PrefetchPriority(enum.Enum):
     ``HIGH`` -- for a later leg of an admitted lookup (e.g. the CacheBlend
     sparse leg). No ``NORMAL`` request starts while a ``HIGH`` one waits, so
     new lookups cannot take the budget an admitted lookup needs to finish.
+
+    ``PEER`` -- for a lookup served to another instance (P2P). It never
+    waits: it loads from L2 only if no local request waits, no other
+    ``PEER`` request is in flight, and both admission checks pass without
+    the idle exception; otherwise it is answered from L1 alone. A local
+    request may hold L1 budget while it waits for a peer's answer, so a peer
+    lookup that waited for L1 budget could leave two instances serving each
+    other waiting on each other. Under ``LOCK``, objects it newly loads from
+    L2 are temporary: they leave L1 when their last reader (the peer, or a
+    local request that hit them meanwhile) releases them, since the peer
+    keeps its own copy and retaining them would evict this instance's working
+    set and fill L1. Objects already resident keep their retention.
     """
 
     NORMAL = enum.auto()
     HIGH = enum.auto()
+    PEER = enum.auto()
 
 
 @dataclass(frozen=True)

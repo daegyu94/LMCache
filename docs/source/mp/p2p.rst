@@ -111,6 +111,25 @@ P2P is enabled per server by the ``--p2p-advertise-url`` flag. The relevant
    * - ``--p2p-store-timeout SECONDS``
      - Deadline for a store into a peer before it counts as a failure
        (default ``30``). Only used with ``--enable-p2p-write``.
+   * - ``--p2p-serve-local-l2``
+     - Also serve peers from this server's local storage L2 (an L2 on this
+       host, such as ``fs_native`` with ``shared`` off), not only from its
+       DRAM L1: a key found there is loaded into the DRAM L1 and read by the
+       peer, instead of the peer recomputing it. Off by default. Requires a
+       single L1 and ``--l1-read-ttl-seconds`` above
+       ``--p2p-lookup-timeout`` plus ``--p2p-load-timeout``; every instance
+       is assumed to use the same P2P timeouts. A load from L2
+       starts only when no local prefetch is waiting, no other peer load is
+       in flight and it fits the in-flight budget; otherwise the peer gets
+       only the keys already in L1. Loaded objects are not kept: they leave
+       L1 when their last reader releases them, normally once the peer has
+       read them, so peer reads do not keep this server's L1 full. If the
+       peer's read times out or is abandoned mid-way, the peer does not
+       release its lock and the object stays until the lock's read TTL
+       lapses. The whole request is
+       loaded before the peer is answered, so the load must finish within the
+       requester's lookup timeout to count as a hit. Every peer that holds a
+       key in its storage L2 may load it for the same request.
 
 P2P also reuses the coordinator connection flags (``--coordinator-url``,
 ``--coordinator-advertise-ip``, ``--coordinator-heartbeat-interval``); the
