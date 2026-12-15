@@ -46,14 +46,26 @@ Every adapter accepts, alongside its type-specific keys, the common
 domain that several LMCache instances share (one S3 bucket, one NFS
 export): with :doc:`coordinator event reporting <../coordinator>`
 enabled, the coordinator's key directory then identifies the pool by
-the adapter's type name — keep **one pool per adapter type** across the
-fleet — deduplicates its placements across instances, and keeps them
-across instance restarts (the bytes outlive any single reporter).
+its backend name, deduplicates its placements across instances, and keeps
+them across instance restarts (the bytes outlive any single reporter).
 Storage private to the instance (the default, ``false``) needs nothing.
+
+The backend name defaults to the adapter's type name. Set the common
+``"backend_name"`` option when adapters of one type use different storage:
+two buckets or exports in the fleet, or two local disks on one server.
+Otherwise the coordinator treats them as one, and a delete from one hides
+the copy in the other. Every server that mounts the same shared pool must
+use the same name. Choose the name before storing data: after a change, the
+coordinator keeps the placements it recorded under the old name, because
+later deletes carry the new one.
 
 .. code-block:: bash
 
     --l2-adapter '{"type": "fs", "base_path": "/mnt/nfs/lmcache", "shared": true}'
+
+    # Two distinct shared pools of one type
+    --l2-adapter '{"type": "fs", "base_path": "/mnt/nfs-a/lmcache", "shared": true, "backend_name": "nfs-a"}' \
+    --l2-adapter '{"type": "fs", "base_path": "/mnt/nfs-b/lmcache", "shared": true, "backend_name": "nfs-b"}'
 
 .. toctree::
    :maxdepth: 2

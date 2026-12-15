@@ -51,6 +51,16 @@ class L2AdapterDescriptor:
         """
         return get_type_name_for_config(self.config)
 
+    @property
+    def backend_name(self) -> str:
+        """
+        Storage identity reported in cache events and capacity declarations.
+
+        Returns:
+            str: The configured ``backend_name``, or the adapter type name.
+        """
+        return self.config.backend_name or self.type_name
+
 
 @dataclass(frozen=True)
 class L1ManagerDescriptor:

@@ -65,8 +65,11 @@ class _FakeAdapterConfig:
 class _FakeDescriptor:
     """Stands in for an ``L2AdapterDescriptor``."""
 
-    def __init__(self, type_name: str, shared: bool) -> None:
+    def __init__(
+        self, type_name: str, shared: bool, backend_name: str | None = None
+    ) -> None:
         self.type_name = type_name
+        self.backend_name = backend_name or type_name
         self.config = _FakeAdapterConfig(shared)
 
 
@@ -272,6 +275,20 @@ class TestStorageManagerCapacities:
         assert by_backend["fs"].shared is False
         assert by_backend["s3"].shared is True
         assert by_backend["s3"].capacity_bytes == 4000 * GIB
+
+    def test_same_type_adapters_report_under_their_own_names(self) -> None:
+        # The coordinator keys capacity by name: one name would keep one row.
+        found = _capacities(
+            [],
+            [
+                (_FakeDescriptor("fs", False, "disk-a"), _FakeAdapter(1 * GIB)),
+                (_FakeDescriptor("fs", False, "disk-b"), _FakeAdapter(2 * GIB)),
+            ],
+        )
+        assert [(c.backend, c.capacity_bytes) for c in found] == [
+            ("disk-a", 1 * GIB),
+            ("disk-b", 2 * GIB),
+        ]
 
     def test_adapter_without_a_configured_cap_reports_zero(self) -> None:
         # fs / mooncake / p2p / sagemaker return 0: undeclared, never "full".

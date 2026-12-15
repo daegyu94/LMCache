@@ -133,10 +133,12 @@ Emission is the emitter's side of the contract — see
 
 Storage media shared by several instances — one S3 bucket, a shared
 filesystem, and soon shared L1 (e.g. a CXL pool) — carry the
-operator-configured `shared` flag, and the **backend type name
-identifies the pool** fleet-wide — deployments must keep one pool per
-backend type (mounting two distinct pools under one type name would
-merge them in the directory). Reporting is per **emitter stream**: in a
+operator-configured `shared` flag, and the **backend name identifies
+the pool** fleet-wide. It defaults to the adapter type; a deployment
+that mounts two distinct pools of one type must give each its own
+`backend_name` (one name for both would merge them in the directory).
+The same holds for two private adapters of one type on one instance:
+under one name, an eviction from one drops the other's placement. Reporting is per **emitter stream**: in a
 controllerless pool the mounting instances report the operations they
 perform; a pool with its own allocation controller has the controller
 report all pool placements on its stream (stores at reservation,

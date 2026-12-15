@@ -891,7 +891,7 @@ class StorageManager:
             capacities.append(
                 ModuleMemoryCapacity(
                     tier=Tier.L2,
-                    backend=desc.type_name,
+                    backend=desc.backend_name,
                     capacity_bytes=int(usage.total_capacity_bytes),
                     shared=bool(desc.config.shared),
                 )
@@ -1670,9 +1670,9 @@ class StorageManager:
                 l1_manager=manager,
             )
         descriptor = L2AdapterDescriptor(index=adapter_id, config=config)
-        # Stamp the registered type name so the adapter's cache events on
-        # the observability bus carry their backend identity.
-        adapter.set_backend_identity(descriptor.type_name, shared=config.shared)
+        # Stamp the identity the adapter's cache events carry. It must match
+        # the one in ``_build_capacities``.
+        adapter.set_backend_identity(descriptor.backend_name, shared=config.shared)
         logger.info(
             "L2 adapter %d (%s) uses L1 %s",
             adapter_id,

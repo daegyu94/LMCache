@@ -194,7 +194,7 @@ size and backing medium, parallel to ``keys``), ``touch_keys`` publishes
 ``l1.keys.accessed`` with keys only, and the L2 base adapter's
 listener-notify funnel
 publishes ``l2.keys.stored`` / ``l2.keys.accessed`` / ``l2.keys.deleted``
-(``keys`` + ``backend`` [adapter type name] + ``sizes`` for stores).  The
+(``keys`` + ``backend`` [`backend_name`, default adapter type name] + ``sizes`` for stores).  The
 subscriber batches inside its event callbacks on the drain thread and
 self-paces flushing by its flush interval, plus a final flush from its
 shutdown hook.

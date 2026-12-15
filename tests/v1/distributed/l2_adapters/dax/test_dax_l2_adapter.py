@@ -941,6 +941,7 @@ class _SerdeLikeWrapper:
 class _FakeAdapterDescriptor:
     def __init__(self, type_name: str, shared: bool = False) -> None:
         self.type_name = type_name
+        self.backend_name = type_name
         # The real L2AdapterDescriptor always carries its config; capacity
         # reporting reads ``shared`` off it.
         self.config = SimpleNamespace(shared=shared)

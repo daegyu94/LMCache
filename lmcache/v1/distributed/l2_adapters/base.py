@@ -392,8 +392,8 @@ class L2AdapterInterface(ABC):
         and runtime-added adapters alike).
 
         Args:
-            name: The registered adapter type name (e.g. ``"fs"``;
-                non-empty).
+            name: The configured ``backend_name``, or the adapter type name
+                (e.g. ``"fs"``); non-empty.
             shared: Whether the adapter mounts a fleet-shared pool (see
                 ``L2AdapterConfigBase.shared``).
 

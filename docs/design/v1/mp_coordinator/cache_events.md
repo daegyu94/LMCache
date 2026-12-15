@@ -127,12 +127,13 @@ listener plumbing or a dedicated flush task:
   `(instance, tier, backend)` their store reported. The L2 base adapter's
   listener-notify funnel publishes the new `l2.keys.stored`
   (`keys`+`sizes`+`backend`), `l2.keys.accessed`, and `l2.keys.deleted`
-  events; the backend name is the registered adapter type and the
-  optional `shared` flag comes from the adapter config, both stamped by
+  events; the backend name is the adapter config's `backend_name`
+  (default: the registered adapter type) and the optional `shared` flag
+  comes from the same config, both stamped by
   the storage manager via `set_backend_identity` at build time — so
   **runtime-added adapters emit automatically**. Batches carry the
-  `shared` flag; for shared batches the backend type name identifies
-  the pool fleet-wide (one pool per backend type), so the directory
+  `shared` flag; for shared batches the backend name identifies
+  the pool fleet-wide (one pool per backend name), so the directory
   deduplicates shared-storage placements across emitters (see
   `key_directory.md` — Shared pools).
   The LMCache-driven store path additionally publishes

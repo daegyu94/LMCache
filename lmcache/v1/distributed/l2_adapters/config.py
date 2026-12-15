@@ -186,6 +186,11 @@ class L2AdapterConfigBase(ABC):
     #: several instances (e.g. one S3 bucket or shared filesystem).
     shared: bool = False
 
+    #: Storage identity in cache events and capacity reports; ``None`` uses the
+    #: adapter type name. Adapters of one type over different storage need
+    #: different names, and servers mounting one shared pool need the same one.
+    backend_name: str | None = None
+
     #: Populated by ``_parse_persist_config`` after ``from_dict``.
     #: Defaults to ``PersistConfig()`` (persist enabled).
     persist_config: PersistConfig = PersistConfig()
@@ -209,6 +214,26 @@ class L2AdapterConfigBase(ABC):
     #:     ``"float8_e4m3fn"``) and ``max_workers`` (thread-pool size
     #:     for async (de)serialize, default ``1``).
     serde_config: SerdeConfig | None = None
+
+    @staticmethod
+    def _parse_backend_name(d: dict[str, object]) -> str | None:
+        """Parse the optional ``"backend_name"`` key from an adapter JSON spec.
+
+        Args:
+            d: The adapter JSON spec.
+
+        Returns:
+            The configured name, or ``None`` when the key is absent.
+
+        Raises:
+            ValueError: If the value is not a non-empty string.
+        """
+        name = d.get("backend_name")
+        if name is None:
+            return None
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"'backend_name' must be a non-empty string, got {name!r}")
+        return name
 
     @staticmethod
     def _parse_serde_config(d: dict[str, object]) -> SerdeConfig | None:
@@ -541,6 +566,7 @@ def parse_args_to_l2_adapters_config(args: argparse.Namespace) -> L2AdaptersConf
                 )
             adapter_cfg = config_cls.from_dict(d)
             adapter_cfg.shared = bool(d.get("shared", False))
+            adapter_cfg.backend_name = L2AdapterConfigBase._parse_backend_name(d)
             adapter_cfg.eviction_config = L2AdapterConfigBase._parse_eviction_config(d)
             adapter_cfg.persist_config = L2AdapterConfigBase._parse_persist_config(d)
             adapter_cfg.serde_config = L2AdapterConfigBase._parse_serde_config(d)
