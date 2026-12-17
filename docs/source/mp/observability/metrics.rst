@@ -262,6 +262,37 @@ For the full design rationale (including which event types drive each
 counter and why ``lmcache_instance_id`` is deferred), see
 ``docs/design/v1/mp_observability/METRICS.md`` in the source tree.
 
+P2P Lookup Metrics
+~~~~~~~~~~~~~~~~~~
+
+Each lookup a server sends to one P2P peer counts once when the server
+collects its result.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 15 45
+
+   * - Metric
+     - Type
+     - Description
+   * - ``lmcache_mp.p2p_lookups``
+     - Counter
+     - Peer lookups, tagged by ``outcome``: ``answered`` (the peer
+       returned its hits or misses), ``timeout`` (no acknowledgement within
+       the 3 s RPC deadline, or no result before the lookup deadline),
+       ``failed`` (the RPC failed), or
+       ``skipped_unhealthy`` (not sent, because the peer stopped answering
+       and has not answered a probe since). Every outcome but
+       ``answered`` makes the lookup a miss on that peer.
+   * - ``lmcache_mp.p2p_lookup_latency``
+     - Histogram
+     - Seconds from sending a peer lookup to collecting its result,
+       timeout or failure. ``skipped_unhealthy`` lookups are not recorded.
+
+A frozen peer shows up as ``timeout`` lookups, each of which holds the
+request until its deadline. The metrics carry no peer label; ``is_healthy`` of each P2P
+adapter in ``/status`` shows which peer is marked.
+
 Lookup Hit-Rate Metrics
 ~~~~~~~~~~~~~~~~~~~~~~~
 

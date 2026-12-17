@@ -149,6 +149,21 @@ needed when that happens.
 
 ---
 
+
+## P2P Lookup Events
+
+| EventType | Metadata keys | Types | Vocabulary |
+|---|---|---|---|
+| `P2P_LOOKUP_FINISHED` | `outcome`, `elapsed_s` | `str`, `float` | `outcome` ∈ {`answered`, `timeout`, `failed`, `skipped_unhealthy`} |
+
+Producer: `PeerL2AdapterBase.query_lookup_and_lock_result`, once per lookup to
+one peer, when the prefetch controller collects it. `elapsed_s` runs from
+sending the lookup to that collection. A `skipped_unhealthy` lookup was never
+sent because the peer is marked unresponsive. `timeout` covers both an
+acknowledgement that missed its RPC deadline and a result that missed the
+lookup deadline. It feeds the P2P lookup metrics
+in [METRICS.md](METRICS.md#p2p-lookup-metrics).
+
 ## Timeout Events
 
 Cross-component health event. Published by `publish_timeout`

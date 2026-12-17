@@ -35,6 +35,8 @@ from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import (
     PeerL2AdapterBase,
 )
 from lmcache.v1.distributed.p2p import P2PClient
+from lmcache.v1.mp_observability.event import EventType
+from lmcache.v1.mp_observability.event_bus import EventBusConfig, init_event_bus
 from lmcache.v1.transport.errors import (
     MPRequestError,
     MPServerUnavailableError,
@@ -1681,6 +1683,98 @@ def test_unacknowledged_peer_is_skipped_until_a_probe_is_answered(ack_error):
         assert adapter.query_lookup_and_lock_result(submit()).popcount() == 1
         assert req_client.p2p_lookup_and_lock.call_count == 3
         assert req_client.probe.call_count == 2
+
+
+@pytest.fixture
+def lookup_outcomes():
+    """Enable the global event bus and collect each finished lookup's outcome.
+
+    Adapters take the bus when they are built, so build them in the test.
+    """
+    bus = init_event_bus(EventBusConfig(enabled=True, max_queue_size=1_000))
+    events: list = []
+    bus.subscribe(EventType.P2P_LOOKUP_FINISHED, events.append)
+    bus.start()
+
+    def outcomes(count: int) -> list[str]:
+        deadline = time.monotonic() + 2.0
+        while len(events) < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return [e.metadata["outcome"] for e in events]
+
+    try:
+        yield outcomes, events
+    finally:
+        bus.stop()
+        init_event_bus(EventBusConfig(enabled=False))
+
+
+def test_finished_lookups_publish_their_outcome(lookup_outcomes):
+    """Each collected lookup publishes one outcome: a result, a failed RPC, a
+    lookup to a peer marked unresponsive, and a missed deadline."""
+    outcomes, events = lookup_outcomes
+    addresses = [TransferChannelAddress(offset=100, size=10)]
+    with _adapter(lookup_timeout_s=0.05) as (adapter, req_client, *_):
+        req_client.p2p_lookup_and_lock.side_effect = [
+            _FakeFuture(value=7),
+            _FakeFuture(exc=MPServerUnavailableError("UNAVAILABLE", "peer down")),
+            _PendingFuture(),
+        ]
+        req_client.p2p_query_lookup_results.return_value = _FakeFuture(value=addresses)
+        req_client.probe.return_value = _PendingFuture()
+
+        def submit() -> int:
+            return adapter.submit_lookup_and_lock_task([_key(0)], {0: _LAYOUT})
+
+        assert adapter.query_lookup_and_lock_result(submit()).popcount() == 1
+        assert adapter.query_lookup_and_lock_result(submit()).popcount() == 0
+        # The failed ack marked the peer: the next lookup is not sent.
+        assert adapter.query_lookup_and_lock_result(submit()).popcount() == 0
+        assert req_client.p2p_lookup_and_lock.call_count == 2
+
+        assert outcomes(3) == ["answered", "failed", "skipped_unhealthy"]
+
+    with _adapter(lookup_timeout_s=0.05) as (adapter, req_client, *_):
+        req_client.p2p_lookup_and_lock.return_value = _PendingFuture()
+        task_id = adapter.submit_lookup_and_lock_task([_key(0)], {0: _LAYOUT})
+        time.sleep(0.1)
+        assert adapter.query_lookup_and_lock_result(task_id).popcount() == 0
+
+        assert outcomes(4)[3] == "timeout"
+        assert events[3].metadata["elapsed_s"] >= 0.05
+
+
+@pytest.mark.parametrize(
+    "ack_error, outcome",
+    [
+        (MPRequestError("DEADLINE_EXCEEDED", "peer frozen"), "timeout"),
+        (MPRequestError("INTERNAL", "peer rejected the RPC"), "failed"),
+    ],
+    ids=["rpc-deadline", "rpc-error"],
+)
+def test_failed_ack_outcome_follows_its_error(lookup_outcomes, ack_error, outcome):
+    """An ack that missed its RPC deadline is a timeout, like a missed ack
+    deadline; any other ack error is a failure."""
+    outcomes, _events = lookup_outcomes
+    with _adapter() as (adapter, req_client, *_):
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(exc=ack_error)
+        task_id = adapter.submit_lookup_and_lock_task([_key(0)], {0: _LAYOUT})
+        assert adapter.query_lookup_and_lock_result(task_id).popcount() == 0
+
+        assert outcomes(1) == [outcome]
+
+
+def test_second_failed_query_publishes_failed(lookup_outcomes):
+    outcomes, _events = lookup_outcomes
+    with _adapter() as (adapter, req_client, *_):
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=7)
+        req_client.p2p_query_lookup_results.return_value = _FakeFuture(
+            exc=RuntimeError("peer rejected the RPC")
+        )
+        task_id = adapter.submit_lookup_and_lock_task([_key(0)], {0: _LAYOUT})
+        assert adapter.query_lookup_and_lock_result(task_id).popcount() == 0
+
+        assert outcomes(1) == ["failed"]
 
 
 def test_a_peer_error_on_an_ack_does_not_skip_the_peer():

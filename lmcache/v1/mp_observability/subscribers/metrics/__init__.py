@@ -39,6 +39,9 @@ from lmcache.v1.mp_observability.subscribers.metrics.lookup import (
 from lmcache.v1.mp_observability.subscribers.metrics.mp_transfer import (
     MPTransferCountersSubscriber,
 )
+from lmcache.v1.mp_observability.subscribers.metrics.p2p_lookup import (
+    P2PLookupMetricsSubscriber,
+)
 from lmcache.v1.mp_observability.subscribers.metrics.phase_timing import (
     TransferPhaseMetricsSubscriber,
 )
@@ -64,6 +67,7 @@ __all__ = [
     "L2ThroughputSubscriber",
     "LookupMetricsSubscriber",
     "MPTransferCountersSubscriber",
+    "P2PLookupMetricsSubscriber",
     "SMLifecycleSubscriber",
     "TimeoutMetricsSubscriber",
     "TransferPhaseMetricsSubscriber",

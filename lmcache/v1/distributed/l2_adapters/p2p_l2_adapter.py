@@ -62,6 +62,7 @@ from lmcache.v1.distributed.l2_adapters.factory import register_l2_adapter_facto
 from lmcache.v1.distributed.p2p import LOOKUP_RPC_TIMEOUT_S, P2PClient
 from lmcache.v1.distributed.transfer_channel import get_transfer_channel_context
 from lmcache.v1.memory_management import BorrowedMemoryObj, Lease, MemoryObj
+from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.platform import HAS_EVENTFD, create_event_notifier
 from lmcache.v1.transport.errors import (
     REQUEST_FAILURES,
@@ -86,6 +87,10 @@ class _LookupTask:
     query_in_flight: bool = False
     query_failures: int = 0
     failed: bool = False
+    # Not sent: the peer is marked unhealthy.
+    skipped: bool = False
+    # The peer did not acknowledge the lookup within its RPC deadline.
+    timed_out: bool = False
     # ``time.monotonic()`` just before the lookup was sent.
     started_at: float = 0.0
 
@@ -488,6 +493,7 @@ class PeerL2AdapterBase(L2AdapterInterface):
                 return task_id
             if not self._health.check_health():
                 task.failed = True
+                task.skipped = True
                 self._lookup_efd.notify()
                 return task_id
             future = self._req_client.p2p_lookup_and_lock(keys, group_layout_descs)
@@ -527,6 +533,20 @@ class PeerL2AdapterBase(L2AdapterInterface):
 
         # The task left the table under the lock, so no completion can change
         # it any more.
+        if task.addresses is not None:
+            outcome = "answered"
+        elif task.skipped:
+            outcome = "skipped_unhealthy"
+        elif task.failed and not task.timed_out:
+            outcome = "failed"
+        else:
+            outcome = "timeout"
+        self._event_bus.publish(
+            Event(
+                event_type=EventType.P2P_LOOKUP_FINISHED,
+                metadata={"outcome": outcome, "elapsed_s": now - task.started_at},
+            )
+        )
         if task.addresses is not None:
             return self._process_lookup_result(
                 task.keys, task.addresses, task.started_at
@@ -623,13 +643,18 @@ class PeerL2AdapterBase(L2AdapterInterface):
         # Any transport or server error must become a miss now: an error that
         # escapes the callback is only logged, leaving the task pending until
         # its ack deadline.
-        except Exception:
+        except Exception as exc:
             if not self._closed and self._health.is_healthy:
                 logger.exception(
                     "P2P lookup submit to %s failed; treating as a miss",
                     self._config.peer_mq_server_url,
                 )
-            self._finish_lookup(task_id, failed=True)
+            # The RPC deadline equals the ack deadline: either may end an
+            # unanswered lookup first, and both are a timeout.
+            timed_out = (
+                isinstance(exc, MPRequestError) and exc.code == "DEADLINE_EXCEEDED"
+            )
+            self._finish_lookup(task_id, failed=True, timed_out=timed_out)
             return
         with self._lookup_lock:
             task = self._lookup_tasks.get(task_id)
@@ -700,18 +725,23 @@ class PeerL2AdapterBase(L2AdapterInterface):
             task.addresses = addresses
             self._lookup_efd.notify()
 
-    def _finish_lookup(self, task_id: L2TaskId, failed: bool) -> None:
+    def _finish_lookup(
+        self, task_id: L2TaskId, failed: bool, timed_out: bool = False
+    ) -> None:
         """Mark a lookup finished and signal the lookup event fd.
 
         Args:
             task_id: The local lookup task id.
             failed: Whether the lookup failed (reported as a miss).
+            timed_out: Whether it failed because the peer did not answer in
+                time, for the outcome the lookup reports.
         """
         with self._lookup_lock:
             task = self._lookup_tasks.get(task_id)
             if task is None or self._closed:
                 return
             task.failed = failed
+            task.timed_out = timed_out
             self._lookup_efd.notify()
 
     @abstractmethod

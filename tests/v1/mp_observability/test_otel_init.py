@@ -274,6 +274,7 @@ def _stub_metrics_subscriber_modules(monkeypatch):
         "L2ThroughputSubscriber",
         "LookupMetricsSubscriber",
         "MPTransferCountersSubscriber",
+        "P2PLookupMetricsSubscriber",
         "SMLifecycleSubscriber",
         "TimeoutMetricsSubscriber",
         "TransferPhaseMetricsSubscriber",

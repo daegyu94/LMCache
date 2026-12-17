@@ -66,6 +66,9 @@ class EventType(Enum):
     # L2 failure events (L1/L2 health monitoring)
     L2_PREFETCH_FAILED = "l2.prefetch.failed"
 
+    # A lookup to one P2P peer left the adapter (answered, timed out, ...).
+    P2P_LOOKUP_FINISHED = "p2p.lookup.finished"
+
     # MP Server request-level events (start/end pairs)
     MP_STORE_START = "mp.store.start"
     MP_STORE_END = "mp.store.end"

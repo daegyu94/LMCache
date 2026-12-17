@@ -313,6 +313,31 @@ sum(rate(lmcache_mp_lookup_early_exit_requests_total[5m])) by (reason)
 
 ---
 
+## P2P Lookup Metrics
+
+| OTel metric name | Prometheus name | Type | Source event | Calculation | Tags |
+|---|---|---|---|---|---|
+| `lmcache_mp.p2p_lookups` | `lmcache_mp_p2p_lookups_total` | Counter | `P2P_LOOKUP_FINISHED` | +1 per lookup to one peer | `outcome` ∈ {`answered`, `timeout`, `failed`, `skipped_unhealthy`} |
+| `lmcache_mp.p2p_lookup_latency` | `lmcache_mp_p2p_lookup_latency_seconds` | Histogram (buckets 1 ms to 10.5 s) | `P2P_LOOKUP_FINISHED` | `elapsed_s` of every lookup that was sent (all outcomes but `skipped_unhealthy`) | none |
+
+**What it answers:** How long do peer lookups take, and how many of them lose
+their hits because the peer timed out, failed, or was skipped as unresponsive?
+A frozen peer shows up as `timeout` lookups: one that does not acknowledge a
+lookup within the 3 s RPC deadline, or acknowledges it but returns no result
+before the lookup deadline, holds the request for that long.
+
+There is no per-peer label: peers come and go, and an OTel counter or
+histogram cannot drop the series of a peer that left. To find the peer, read
+`is_healthy` and `in_flight_lookups` of each P2P adapter in `/status`.
+
+```promql
+# Share of peer lookups that did not return a result:
+sum(rate(lmcache_mp_p2p_lookups_total{outcome!="answered"}[5m]))
+/ sum(rate(lmcache_mp_p2p_lookups_total[5m]))
+```
+
+---
+
 ## L0 (GPU) Block Lifecycle Histograms
 
 Sampled (default 1%) GPU KV cache block lifecycle tracking via shadow monitoring
