@@ -521,12 +521,14 @@ carries `bytes_transferred()` covering only the bytes actually written.
 The `L2_STORE_COMPLETED` event propagates this value, and the store
 throughput subscriber records `bytes_transferred / dt`; when
 `bytes_transferred <= 0` (every key fast-pathed) the sample is dropped
-entirely. The load path continues to use the submitted `total_bytes`.
+entirely. The load path does the same with the `bytes_transferred` of
+`L2_LOAD_TASK_COMPLETED`, the size of the objects that loaded, so a load
+that delivered nothing (e.g. it timed out) records no sample.
 
 | OTel metric name | Prometheus name | Type | Source event | Calculation |
 |---|---|---|---|---|
 | `lmcache_mp.l2_store_throughput` | `lmcache_mp_l2_store_throughput_GBs` | Histogram | `L2_STORE_SUBMITTED` → `L2_STORE_COMPLETED` | `bytes_transferred / (completed_ts - submitted_ts) / 1e9` per task. `bytes_transferred` is read from the `L2_STORE_COMPLETED` event (populated from the `L2StoreResult` returned by `pop_completed_store_tasks()`); samples where `bytes_transferred <= 0` (e.g. duplicate-key fast paths that skip the write) are dropped, so the histogram reflects real work, not submitted-but-skipped bytes. |
-| `lmcache_mp.l2_load_throughput` | `lmcache_mp_l2_load_throughput_GBs` | Histogram | `L2_LOAD_TASK_SUBMITTED` → `L2_LOAD_TASK_COMPLETED` | `total_bytes / (completed_ts - submitted_ts) / 1e9` per (request, adapter) pair. The load path still uses submitted `total_bytes`; per-task real-bytes accounting only applies to the store path. |
+| `lmcache_mp.l2_load_throughput` | `lmcache_mp_l2_load_throughput_GBs` | Histogram | `L2_LOAD_TASK_SUBMITTED` → `L2_LOAD_TASK_COMPLETED` | `bytes_transferred / (completed_ts - submitted_ts) / 1e9` per (request, adapter) pair. `bytes_transferred` on `L2_LOAD_TASK_COMPLETED` is the size of the objects that loaded; samples where it is 0 (every object failed, e.g. a timed-out load) are dropped, so a failed load does not read as a slow one. |
 
 **What it answers:** What end-to-end throughput is each L2 adapter
 delivering? Which backends are keeping up with demand, and which are

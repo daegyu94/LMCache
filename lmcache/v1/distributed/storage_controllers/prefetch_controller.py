@@ -489,6 +489,10 @@ class InFlightPrefetchRequest:
     # Entries are removed as load results arrive.
     load_bytes_by_adapter: dict[int, int] = field(default_factory=dict)
 
+    # L2 adapter idx -> size of each object of its in-flight load, in the
+    # order the keys were submitted, to count the bytes the load delivered.
+    load_object_sizes_by_adapter: dict[int, list[int]] = field(default_factory=dict)
+
     # Cells loaded from L2 so far, one row per key group; empty until the
     # first load result is admitted.
     l2_loaded_cells: Bitmap2D = field(default_factory=lambda: Bitmap2D([]))
@@ -1595,8 +1599,10 @@ class PrefetchController(StorageControllerInterface):
             plan_keys.extend(keys)
 
             # Groups may differ in object size, so sum per object.
-            total_bytes = sum(obj.get_size() for obj in objects)
+            object_sizes = [obj.get_size() for obj in objects]
+            total_bytes = sum(object_sizes)
             request.load_bytes_by_adapter[l2_idx] = total_bytes
+            request.load_object_sizes_by_adapter[l2_idx] = object_sizes
             self._event_bus.publish(
                 Event(
                     event_type=EventType.L2_LOAD_TASK_SUBMITTED,
@@ -1735,6 +1741,8 @@ class PrefetchController(StorageControllerInterface):
             # row-major order, so ``result`` is a flat bitmap over them.
             planned = states.l2_locked_keys[adapter_idx]
             loaded = _scatter_bitmaps(planned, result)
+            object_sizes = request.load_object_sizes_by_adapter.pop(adapter_idx)
+            loaded_bytes = sum(object_sizes[i] for i in result.get_indices_list())
             failed = planned - loaded
             l1_idx = self._get_l2_affinity_manager(adapter_idx)
             l1_manager = self._l1_managers[l1_idx]
@@ -1781,6 +1789,7 @@ class PrefetchController(StorageControllerInterface):
                         "adapter_index": adapter_idx,
                         "task_id": task_id,
                         "l2_name": self._adapter_descriptors[adapter_idx].type_name,
+                        "bytes_transferred": loaded_bytes,
                     },
                 )
             )

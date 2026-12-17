@@ -643,7 +643,9 @@ attribute — the registered adapter type (e.g. ``"fs"``, ``"nixl_store"``,
      - L1→L2 store throughput in GB/s per request.
    * - ``lmcache_mp.l2_load_throughput``
      - Histogram
-     - L2→L1 load throughput in GB/s per (request, adapter) pair.
+     - L2→L1 load throughput in GB/s per (request, adapter) pair, over
+       the bytes that loaded. A load where every object failed (for
+       example, one that timed out) records no sample.
 
 **PromQL for average throughput (GB/s), per backend:**
 

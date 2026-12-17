@@ -15,9 +15,9 @@ Implementation:
     across multiple adapters, so per-adapter correlation is required to
     attribute throughput to the right ``l2_name``.
   - ``total_bytes`` is read from the SUBMITTED event and cached in the
-    subscriber's pending dict alongside the start timestamp, so the
-    COMPLETED event does not need to carry it.  This keeps the byte
-    accounting out of the controllers' in-flight task state.
+    subscriber's pending dict alongside the start timestamp.  The COMPLETED
+    event carries ``bytes_transferred``, the bytes the task actually moved;
+    a sample whose ``bytes_transferred`` is 0 is dropped.
   - ``(end_ts - start_ts)`` spans submit -> complete and therefore
     includes adapter queue, network, and disk time — not just transfer.
     The histogram is "bytes / end-to-end latency", not raw transfer rate.
@@ -61,7 +61,7 @@ class L2ThroughputSubscriber(EventSubscriber):
             "lmcache_mp.l2_load_throughput",
             description=(
                 "Histogram of L2->L1 load throughput in GB/s, measured "
-                "per (request, adapter) pair as total_bytes / "
+                "per (request, adapter) pair as loaded bytes / "
                 "(completed_ts - submitted_ts).  Spans adapter queue + "
                 "network/disk I/O."
             ),
@@ -114,11 +114,14 @@ class L2ThroughputSubscriber(EventSubscriber):
         key = self._load_key(event)
         if key is None:
             return
+        # A load that delivers nothing (e.g. it timed out) is not a sample:
+        # its elapsed time over the submitted bytes would read as a slow load.
         self._record(
             event=event,
             correlation_key=key,
             pending=self._pending_load,
             hist=self._load_hist,
+            real_bytes_transferred=event.metadata["bytes_transferred"],
         )
 
     # -- Correlation-key helpers ------------------------------------------

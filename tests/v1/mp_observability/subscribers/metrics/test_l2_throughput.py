@@ -106,9 +106,8 @@ def _load_completed(
     adapter_index: int = 0,
     l2_name: str = "fs",
     task_id: int = 0,
+    bytes_transferred: int = 0,
 ) -> Event:
-    # L2_LOAD_TASK_COMPLETED does not carry total_bytes; bytes are
-    # looked up from the subscriber's SUBMITTED-time cache.
     return Event(
         event_type=EventType.L2_LOAD_TASK_COMPLETED,
         timestamp=t,
@@ -117,6 +116,7 @@ def _load_completed(
             "adapter_index": adapter_index,
             "task_id": task_id,
             "l2_name": l2_name,
+            "bytes_transferred": bytes_transferred,
         },
     )
 
@@ -240,6 +240,7 @@ class TestLoadThroughput:
                 t=2000.05,
                 adapter_index=1,
                 l2_name="mooncake_store",
+                bytes_transferred=500_000_000,
             )
         )
 
@@ -248,6 +249,36 @@ class TestLoadThroughput:
 
         attrs = _attrs_of_nonzero_dps(_LOAD_METRIC)
         assert any(a.get("l2_name") == "mooncake_store" for a in attrs)
+
+    def test_load_that_delivered_nothing_drops_sample(self, subscriber):
+        # A load that timed out delivers no bytes; submitted bytes over its
+        # elapsed time would read as a slow load.
+        count_before = _total_count(_LOAD_METRIC)
+
+        subscriber._on_load_submitted(
+            _load_submitted(request_id=13, t=0.0, total_bytes=1_000_000_000)
+        )
+        subscriber._on_load_completed(
+            _load_completed(request_id=13, t=10.0, bytes_transferred=0)
+        )
+
+        assert _total_count(_LOAD_METRIC) == count_before
+        assert (13, 0) not in subscriber._pending_load
+
+    def test_partial_load_uses_delivered_bytes(self, subscriber):
+        count_before = _total_count(_LOAD_METRIC)
+        sum_before = _sum(_LOAD_METRIC)
+
+        # 1 GB of 4 GB submitted delivered in 0.1 s -> 10 GB/s
+        subscriber._on_load_submitted(
+            _load_submitted(request_id=14, t=0.0, total_bytes=4_000_000_000)
+        )
+        subscriber._on_load_completed(
+            _load_completed(request_id=14, t=0.1, bytes_transferred=1_000_000_000)
+        )
+
+        assert _total_count(_LOAD_METRIC) == count_before + 1
+        assert _sum(_LOAD_METRIC) - sum_before == pytest.approx(10.0, rel=1e-6)
 
 
 # ---------------------------------------------------------------------------
@@ -387,7 +418,7 @@ class TestStoreBytesTransferred:
 
     def test_absent_field_falls_back_to_submitted_bytes(self, subscriber):
         # Adapters that don't track per-task transfer bytes omit the
-        # field; behavior matches the load path -- submitted bytes / dt.
+        # field; the sample then uses the submitted bytes / dt.
         count_before = _total_count(_STORE_METRIC)
         sum_before = _sum(_STORE_METRIC)
 

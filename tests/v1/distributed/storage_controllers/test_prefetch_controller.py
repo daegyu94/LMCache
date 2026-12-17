@@ -82,6 +82,8 @@ from lmcache.v1.memory_management import (
     MemoryObjMetadata,
     TensorMemoryObj,
 )
+from lmcache.v1.mp_observability.event import EventType
+from lmcache.v1.mp_observability.event_bus import EventBusConfig, init_event_bus
 from tests.v1.distributed.borrowing_mock import (
     BorrowingMockL2Adapter,
     BorrowingMockL2AdapterConfig,
@@ -593,6 +595,63 @@ class TestSingleAdapterPrefetch:
         l1_manager.finish_read(held)
         ctrl.stop()
         fault.close()
+
+    @pytest.mark.parametrize(
+        "gap_indices, loaded_per_group",
+        [((1,), (2, 3)), (tuple(range(6)), (0, 0))],
+        ids=["one-failed", "all-failed"],
+    )
+    def test_load_completed_event_counts_only_loaded_bytes(
+        self, l1_manager, gap_indices, loaded_per_group
+    ):
+        """The per-adapter load completion reports the bytes of the objects
+        that loaded, not the bytes submitted, with groups of different
+        object sizes in one load."""
+        bus = init_event_bus(EventBusConfig(enabled=True, max_queue_size=1_000))
+        events = []
+        bus.subscribe(EventType.L2_LOAD_TASK_COMPLETED, events.append)
+        bus.start()
+        big, small = (
+            make_layout(),
+            MemoryLayoutDesc(
+                shapes=[torch.Size([50, 2, 512])], dtypes=[torch.bfloat16]
+            ),
+        )
+        big_keys = [make_object_key(i, gid=0) for i in range(3)]
+        small_keys = [make_object_key(i, gid=1) for i in range(3)]
+        inner = make_adapter()
+        store_keys_in_l2(inner, big_keys, big)
+        store_keys_in_l2(inner, small_keys, small)
+        # Load positions are row-major: 0-2 are big objects, 3-5 small ones.
+        fault = FaultInjectL2Adapter(inner, rate=0.0, seed=0, gap_indices=gap_indices)
+        ctrl = make_controller(l1_manager, [fault])
+        ctrl.start()
+        rows = [
+            make_group(big_keys),
+            GroupedObjectKeys(keys=small_keys, object_group_id=1, layout_desc=small),
+        ]
+        try:
+            req_id = ctrl.submit_prefetch_request(
+                make_spec(rows, fetching_policy="full")
+            )
+            result = wait_for_result(ctrl, req_id)
+            assert wait_for_condition(lambda: len(events) == 1)
+
+            big_bytes = 100 * 2 * 512 * 2
+            small_bytes = 50 * 2 * 512 * 2
+            loaded_big, loaded_small = loaded_per_group
+            assert events[0].metadata["bytes_transferred"] == (
+                loaded_big * big_bytes + loaded_small * small_bytes
+            )
+            l1_manager.finish_read(
+                [big_keys[i] for i in row_bits(result, 0)]
+                + [small_keys[i] for i in row_bits(result, 1)]
+            )
+        finally:
+            ctrl.stop()
+            fault.close()
+            bus.stop()
+            init_event_bus(EventBusConfig(enabled=False))
 
 
 # =============================================================================
