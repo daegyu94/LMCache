@@ -10,7 +10,9 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 # First Party
-from lmcache.v1.common.frozen_dict import freeze_dict
+from lmcache.v1.common.frozen_dict import FrozenDict, freeze_dict
+
+_NO_TAGS: FrozenDict[str, str] = FrozenDict()
 
 
 def validate_identity_tags(tags: Mapping[str, str]) -> None:
@@ -61,12 +63,15 @@ class ObjectKeyIdentity:
             raise ValueError("model_name must not contain '@'")
         if self.object_group_id < 0:
             raise ValueError("object_group_id must be >= 0")
-        if any(char in self.cache_salt for char in "@/\\\x00"):
-            raise ValueError("cache_salt must not contain '@', '/', '\\' or NUL")
-        if len(self.cache_salt) > 128:
-            raise ValueError("cache_salt exceeds max length 128")
+        # A request builds a key per chunk, mostly without a salt or tags.
+        if self.cache_salt != "":
+            if any(char in self.cache_salt for char in "@/\\\x00"):
+                raise ValueError("cache_salt must not contain '@', '/', '\\' or NUL")
+            if len(self.cache_salt) > 128:
+                raise ValueError("cache_salt exceeds max length 128")
         validate_identity_tags(self.tags)
-        object.__setattr__(self, "tags", freeze_dict(self.tags, sort_keys=True))
+        tags = freeze_dict(self.tags, sort_keys=True) if self.tags else _NO_TAGS
+        object.__setattr__(self, "tags", tags)
 
     @classmethod
     def for_chunks(
