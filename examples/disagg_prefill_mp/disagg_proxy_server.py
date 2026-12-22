@@ -21,6 +21,8 @@ from lmcache.v1.common.logging import init_logger
 
 logger = init_logger(__name__)
 
+_STORE_NOTIFICATION_TIMEOUT_S = 60.0
+
 # Global dictionary to store asyncio.Events indexed by request ID.
 # This is shared between the main proxy app and the telemetry app.
 pending_requests: dict[str, asyncio.Event] = {}
@@ -245,7 +247,9 @@ def notify_request(chatcmpl_request_id: str) -> bool:
     return False
 
 
-async def _handle_disagg_request(request: Request, endpoint: str):
+async def _handle_disagg_request(
+    request: Request, endpoint: str
+) -> JSONResponse | StreamingResponse:
     """
     Common handler for disaggregated prefill/decode requests.
 
@@ -290,8 +294,13 @@ async def _handle_disagg_request(request: Request, endpoint: str):
                 prefill_duration,
             )
 
-            # Wait for the event to be signaled (KV store finished)
-            await event.wait()
+            try:
+                await asyncio.wait_for(event.wait(), _STORE_NOTIFICATION_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                return JSONResponse(
+                    status_code=504,
+                    content={"detail": "Timed out waiting for the prefill KV store"},
+                )
             notify_time = time.monotonic()
             notify_wait_duration = notify_time - prefill_first_response_time
             logger.info(

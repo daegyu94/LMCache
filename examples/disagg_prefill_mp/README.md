@@ -10,6 +10,7 @@ The figure above shows the PD architecture. The workflow goes as:
 - The `request_telemetry` class reports the finished store event back to the router
 - The router then send the request to decode instance.
 
+If the store notification has not arrived within 60 seconds of the prefill response, the router returns HTTP `504 Gateway Timeout` and skips the decode request.
 
 **NOTE:** the current code only support 1p1d for now.
 **NOTE:** the current code is not optimized for perf.
