@@ -112,7 +112,7 @@ class _StoreTask:
     write_task_id: int | None = None
     """ Transfer-channel task writing ``reserved_keys``; set once submitted. """
     commit_future: MessagingFuture[list[bool]] | None = None
-    """ Set once the peer was asked to commit a fully written task. """
+    """Set once the peer was asked to commit the keys that were written."""
 
 
 class PeerL2AdapterConfigBase(L2AdapterConfigBase):
@@ -1166,9 +1166,10 @@ class P2PL2Adapter(PeerL2AdapterBase):
         """Advance the stores in flight and return the ones that finished.
 
         Returns:
-            The result per finished task. A task succeeds only when every
-            one of its keys is resident on the peer; any other outcome is a
-            failure with 0 bytes.
+            The result per finished task. A task fully succeeds when the
+            peer confirms every key. A partial result includes the confirmed
+            keys and their byte count. A task with no confirmed keys reports
+            failure and zero bytes.
 
         Note:
             Never waits: a store whose next step is not ready stays in
@@ -1428,21 +1429,10 @@ class P2PL2Adapter(PeerL2AdapterBase):
                 )
             return expired
 
-        # The peer keeps the keys that were written and drops the rest, but
-        # the task only succeeds if every one of its keys made it.
-        future = self._req_client.p2p_finish_write(
+        task.commit_future = self._req_client.p2p_finish_write(
             task.reserved_keys, result.succeeded_mask
         )
-        if len(task.reserved_keys) < len(task.keys) or not all(result.succeeded_mask):
-            logger.debug(
-                "P2P store to %s failed: %d of %d keys were written",
-                self._config.peer_mq_server_url,
-                sum(result.succeeded_mask),
-                len(task.keys),
-            )
-            return L2StoreResult(False, 0)
-        task.commit_future = future
-        future.add_done_callback(self._on_commit_answered)
+        task.commit_future.add_done_callback(self._on_commit_answered)
         return None
 
     def _check_commit(
@@ -1462,15 +1452,27 @@ class P2PL2Adapter(PeerL2AdapterBase):
                 self._config.peer_mq_server_url,
             )
             return L2StoreResult(False, 0)
-        if not all(committed):
+        if len(committed) != len(task.reserved_keys):
             logger.warning(
-                "P2P store to %s failed: the peer committed %d of %d keys",
+                "P2P store to %s failed: expected %d commit flags, received %d",
                 self._config.peer_mq_server_url,
-                sum(committed),
-                len(task.keys),
+                len(task.reserved_keys),
+                len(committed),
             )
             return L2StoreResult(False, 0)
-        return L2StoreResult(True, sum(obj.shm_byte_length for obj in task.objects))
+        if len(committed) == len(task.keys) and all(committed):
+            return L2StoreResult(True, sum(obj.shm_byte_length for obj in task.objects))
+        succeeded_keys = frozenset(
+            key for key, ok in zip(task.reserved_keys, committed, strict=True) if ok
+        )
+        if not succeeded_keys:
+            return L2StoreResult(False, 0)
+        committed_bytes = sum(
+            obj.shm_byte_length
+            for key, obj in zip(task.keys, task.objects, strict=True)
+            if key in succeeded_keys
+        )
+        return L2StoreResult(False, committed_bytes, succeeded_keys=succeeded_keys)
 
     def _fail_store_if_expired(
         self, task: _StoreTask, now: float, step: str

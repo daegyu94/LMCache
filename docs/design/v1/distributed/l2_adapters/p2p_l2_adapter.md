@@ -116,25 +116,25 @@ wakeup instead of the next periodic pulse (one pulse is up to
 `--periodic-notifier-interval-ms`, 5 ms by default). The lookup task state is
 shared with those callbacks and guarded by a lock. Failures stay bounded:
 
-- an ack that does not arrive within ~3 s, or a failed ack, is a miss;
+- an ack that does not arrive within \~3 s, or a failed ack, is a miss;
 - an unanswered result query is not sent again: a gRPC call fails once the
   connection is seen to drop, and a copy of one stuck behind an unready
   channel or a silent peer would wait the same way;
 - a failed query is retried once, and a second failure is a miss;
 - the lookup deadline (`lookup_timeout_s`) still bounds the whole lookup;
 - a lookup acknowledgement that fails because the peer is down
-  (`UNAVAILABLE` or `CANCELLED`) or past the ~3 s lookup RPC deadline (a
+  (`UNAVAILABLE` or `CANCELLED`) or past the \~3 s lookup RPC deadline (a
   frozen peer) marks the peer unhealthy (`_PeerHealth`); other ack errors
   are only a miss. While marked, lookups to the peer are a miss at once,
   without an RPC, and the first of them sends a probe that no request waits
   on: a lookup of no keys. It locks nothing, so it waits for a connection
-  with the ~3 s deadline, and a peer that is down is probed at most once per
+  with the \~3 s deadline, and a peer that is down is probed at most once per
   deadline. An acknowledged probe clears the mark. Trade-off: a peer that acks lookups but
   never answers their queries is not marked, and each lookup to it waits
   `lookup_timeout_s`.
 
 The lookup RPC fails fast instead of waiting for a connection and has the
-~3 s deadline, so lookups no longer pile up behind a peer that is down:
+\~3 s deadline, so lookups no longer pile up behind a peer that is down:
 waiting for a connection, they were all sent, and read-locked their keys
 until the peer's read TTL, when the peer came back. The query still waits
 for a connection and has no deadline: it is only sent after the peer acked,
@@ -261,21 +261,17 @@ submits the transfer.
 These figures motivate the callback design; they predate the independent P2P
 gRPC control service and are not current gRPC performance evidence.
 
-**Success means every key of the task is resident on the peer.** A store
-policy may delete the local copies after a successful store, so a task where
-the peer reserved, received or committed only some keys is a failure
-(`L2StoreResult(False, 0)`), and the local copies stay. The peer still keeps
-the keys that were written and committed.
+The requester waits for the commit reply after transferring the reserved objects. A P2P store can complete partially when only some keys are reserved, written, or committed. The result carries the keys confirmed by the peer and the bytes committed for them. The store controller passes only confirmed keys to the L1 deletion policy. The requester retains unconfirmed keys, including all keys when the commit reply is unavailable.
 
 | Failure | Requester | Peer |
 |---|---|---|
-| Peer L1 full | invalid addresses, task fails | nothing reserved; counted in `l1.allocation.failed` with `during="p2p_store"` |
-| Key already resident or being written on the peer | invalid address, task fails | untouched |
+| Peer L1 full | invalid addresses for the unreserved keys | allocation failures counted in `l1.allocation.failed` with `during="p2p_store"` |
+| Key already resident or being written on the peer | invalid address for that key | untouched |
 | Reserve request lost, rejected, or peer too old to know it | task fails on the request failure or at the deadline; buffers from an answer that arrives later are handed back at once | buffers it reserved without the requester ever hearing of it (for example a request delivered after the requester dropped the peer) expire by the L1 write TTL |
-| RDMA write fails for some keys | sends the mask, task fails | commits the written keys, frees the rest |
+| RDMA write fails for some keys | sends the mask and waits for the commit reply | commits the written keys, frees the rest |
 | Transfer not finished at the deadline | tells the peer to discard, task fails | frees the buffers |
 | Requester dies mid-store | — | reservation expires by the L1 write TTL; eviction or the next writer of the key takes the buffer |
-| Reservation gone before the commit | `committed=False`, task fails | nothing admitted |
+| Reservation gone before the commit | `committed=False` for that key | key is not admitted |
 
 One deadline, `store_timeout_s`, covers the whole task from submit. It must
 stay below the peer's L1 write TTL (`--l1-write-ttl-seconds`, default 600 s),

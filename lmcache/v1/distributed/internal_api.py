@@ -216,33 +216,53 @@ class EvictionAction:
 
 
 class L2StoreResult(int):
-    """Immutable result of a completed L2 store task.
+    """Result of a completed L2 store task.
 
     Encodes both the success flag and bytes transferred in the int
-    value: ``>= 0`` means success (value = bytes transferred);
-    ``-1`` means failure.
+    value for task-level outcomes: ``>= 0`` means full success and
+    ``-1`` means the task did not fully succeed. Use the accessors for
+    partial results.
 
     Args:
-        success: Whether the store task succeeded.
-        bytes_transferred: Bytes actually written to L2. Must be >= 0.
+        success: Whether every key in the store task succeeded.
+        bytes_transferred: Bytes written for successful keys. Must be >= 0.
+        succeeded_keys: Confirmed subset for a partially successful task.
+            Omit for full success or failure.
 
     Raises:
         ValueError: If ``bytes_transferred`` is negative.
     """
 
-    def __new__(cls, success: bool, bytes_transferred: int) -> "L2StoreResult":
+    _succeeded_keys: frozenset[ObjectKey] | None = None
+    _partial_bytes: int = 0
+
+    def __new__(
+        cls,
+        success: bool,
+        bytes_transferred: int,
+        *,
+        succeeded_keys: frozenset[ObjectKey] | None = None,
+    ) -> "L2StoreResult":
         if bytes_transferred < 0:
             raise ValueError(f"bytes_transferred must be >= 0, got {bytes_transferred}")
-        return super().__new__(cls, bytes_transferred if success else -1)
+        result = super().__new__(cls, bytes_transferred if success else -1)
+        if succeeded_keys is not None:
+            result._succeeded_keys = succeeded_keys
+            result._partial_bytes = bytes_transferred
+        return result
 
     def is_successful(self) -> bool:
-        """Return ``True`` when the store task succeeded."""
+        """Return ``True`` when all keys in the store task succeeded."""
         return int(self) >= 0
 
+    @property
+    def succeeded_keys(self) -> frozenset[ObjectKey] | None:
+        """Return the confirmed subset, or None for a task-level outcome."""
+        return self._succeeded_keys
+
     def bytes_transferred(self) -> int:
-        """Return the number of bytes actually written, or 0 on failure."""
-        value = int(self)
-        return value if value >= 0 else 0
+        """Return bytes written for successful keys, or 0 on total failure."""
+        return int(self) if self.is_successful() else self._partial_bytes
 
 
 @dataclass(frozen=True)

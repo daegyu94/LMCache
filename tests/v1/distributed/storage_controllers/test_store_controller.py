@@ -35,6 +35,7 @@ from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.eviction_policy.noop import (
     NoOpEvictionPolicy,
 )
+from lmcache.v1.distributed.internal_api import L2StoreResult
 from lmcache.v1.distributed.l1_manager import DramL1Manager
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2Adapter,
@@ -1103,6 +1104,63 @@ class TestStoreControllerCustomPolicy:
 
         ctrl.stop()
         adapter.close()
+
+    def test_partial_store_deletes_and_counts_only_confirmed_keys(
+        self, l1_manager: DramL1Manager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class DeleteConfirmed(StorePolicy):
+            def select_store_targets(
+                self, keys: list[ObjectKey], adapters: list[L2AdapterDescriptor]
+            ) -> dict[int, list[ObjectKey]]:
+                return {adapter.index: list(keys) for adapter in adapters}
+
+            def select_l1_deletions(
+                self, keys: list[ObjectKey], adapter: L2AdapterDescriptor
+            ) -> list[ObjectKey]:
+                return list(keys)
+
+        confirmed, unconfirmed = make_object_key(0), make_object_key(1)
+        adapter = make_adapter()
+        pop_completed = adapter.pop_completed_store_tasks
+        monkeypatch.setattr(
+            adapter,
+            "pop_completed_store_tasks",
+            lambda: {
+                task_id: L2StoreResult(
+                    False, 128, succeeded_keys=frozenset({confirmed})
+                )
+                for task_id in pop_completed()
+            },
+        )
+        bus = init_event_bus(EventBusConfig(enabled=True))
+        events: list[Event] = []
+        bus.subscribe(EventType.L2_STORE_COMPLETED, events.append)
+        bus.start()
+        ctrl = StoreController(
+            l1_manager=l1_manager,
+            l2_adapters=[adapter],
+            adapter_descriptors=[make_descriptor(0)],
+            policy=DeleteConfirmed([l1_manager]),
+        )
+        ctrl.start()
+        try:
+            keys = [confirmed, unconfirmed]
+            assert write_keys_to_l1(l1_manager, keys, make_layout()) == keys
+            assert wait_for_condition(lambda: bool(events))
+            completion = events[0].metadata
+            assert completion["succeeded_count"] == 1
+            assert completion["failed_count"] == 1
+            assert completion["bytes_transferred"] == 128
+            assert completion["key_count_per_salt"] == {confirmed.cache_salt: 1}
+            assert wait_for_condition(
+                lambda: l1_manager.get_object_state(confirmed) is None
+            )
+            assert l1_manager.delete([unconfirmed])[unconfirmed] == L1Error.SUCCESS
+        finally:
+            ctrl.stop()
+            adapter.close()
+            bus.stop()
+            init_event_bus(EventBusConfig(enabled=False))
 
     def test_l1_deletion_decision_is_told_which_adapter_stored(self, l1_manager):
         """The policy sees the adapter that finished, so it can decide per

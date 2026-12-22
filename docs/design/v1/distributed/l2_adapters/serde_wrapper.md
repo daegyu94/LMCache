@@ -242,13 +242,7 @@ task fails**:
 - Load task: `query_load_result(wrapped_id)` returns an all-zeros
   `Bitmap(len(keys))`.
 
-This preserves the **coarse-grained success semantic** of
-`L2AdapterInterface` — store is task-level (the `L2StoreResult.is_successful()`
-flag), load is per-key via bitmap. The alternative ("drop the failed keys,
-succeed with the rest") would silently violate the caller's assumption
-that every key it passed either succeeded (task-level) or failed
-(task-level). Keeping the policy coarse is what lets the controllers
-stay untouched.
+When a store reaches the inner adapter, the wrapper forwards its completion result, including any confirmed subset and its byte count. The wrapper submits the original keys to the inner adapter, so the result refers to the same keys the caller submitted.
 
 Partial load failures inside the inner adapter (some keys in the
 inner bitmap succeed, some fail) are faithfully preserved: only keys
@@ -258,8 +252,8 @@ itself fails).
 
 ## Homogeneity Invariant
 
-`_alloc_temp_buffers` sizes temps from `objects[0].get_shapes() /
-get_dtypes()` under the assumption that **all MemoryObjs in one
+`_alloc_temp_buffers` sizes temps from `objects[0].get_shapes()` and
+`objects[0].get_dtypes()` under the assumption that **all MemoryObjs in one
 submit share a single layout**. The store controller already
 shape-groups keys before calling `submit_store_task`; the prefetch
 controller uses a single `layout_desc` per request for all write

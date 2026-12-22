@@ -186,8 +186,8 @@ Sizing and tuning
 Failure behavior
 ~~~~~~~~~~~~~~~~
 
-Writing to a peer never puts a request at risk: an object leaves the main
-server's memory only after the peer confirmed that it holds it.
+The main server only offers a key for local deletion after the peer confirms
+its commit.
 
 .. list-table::
    :header-rows: 1
@@ -196,8 +196,9 @@ server's memory only after the peer confirmed that it holds it.
    * - Situation
      - What happens
    * - Peer is full
-     - The batch is rejected and stays in the main server's L1, where normal
-       eviction applies. The peer keeps evicting on its own and accepts
+     - If the peer can accept only part of the batch, confirmed keys can
+       leave the main server's L1. Unconfirmed keys stay in L1, where normal
+       eviction applies. The peer keeps evicting on its own and can accept
        later batches.
    * - Peer is down or unreachable
      - Batches sent to it fail at the store timeout and stay local. Objects

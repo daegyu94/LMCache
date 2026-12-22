@@ -195,7 +195,7 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
                 "Serde wrapper: temp alloc failed for store task %d",
                 wrapped_id,
             )
-            self._finalize_store(wrapped_id, success=False)
+            self._finalize_store(wrapped_id, L2StoreResult(False, 0))
             return wrapped_id
 
         # Hold the wrapper lock across submit + reverse-map registration
@@ -224,7 +224,7 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
             with self._lock:
                 self._store_tasks.pop(wrapped_id, None)
             self._release_write_temps(temp_keys)
-            self._finalize_store(wrapped_id, success=False)
+            self._finalize_store(wrapped_id, L2StoreResult(False, 0))
             return wrapped_id
         return wrapped_id
 
@@ -488,7 +488,7 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
 
             if not result:
                 self._release_write_temps(state.temp_keys)
-                self._finalize_store(wrapped_id, success=False)
+                self._finalize_store(wrapped_id, L2StoreResult(False, 0))
                 continue
 
             # Serialize succeeded — transition temps write → read so inner
@@ -506,7 +506,7 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
                 # Temps are now read-locked and temporary — finish_read
                 # is enough; the entries auto-delete.
                 self._l1_manager.finish_read(state.temp_keys)
-                self._finalize_store(wrapped_id, success=False)
+                self._finalize_store(wrapped_id, L2StoreResult(False, 0))
                 continue
 
             # Phase flip and reverse-map insert happen under the same
@@ -536,9 +536,7 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
                 continue
             if state is not None:
                 self._l1_manager.finish_read(state.temp_keys)
-            self._finalize_store(
-                wrapped_id, result.is_successful(), result.bytes_transferred()
-            )
+            self._finalize_store(wrapped_id, result)
 
     def _drain_inner_load(self) -> None:
         """Drain inner load completions; on per-key success submit
@@ -682,14 +680,11 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
     def _finalize_store(
         self,
         wrapped_id: L2TaskId,
-        success: bool,
-        bytes_transferred: int = 0,
+        result: L2StoreResult,
     ) -> None:
         with self._lock:
             self._store_tasks.pop(wrapped_id, None)
-            self._completed_store[wrapped_id] = L2StoreResult(
-                success, bytes_transferred
-            )
+            self._completed_store[wrapped_id] = result
         try:
             self._store_efd.notify()
         except OSError:

@@ -449,6 +449,22 @@ def test_p2p_store_into_a_full_peer_fails_and_leaves_it_unchanged() -> None:
         assert pair.peer_values(too_many[:1]) == [7]
 
 
+def test_p2p_store_reports_only_newly_committed_keys() -> None:
+    resident, new = _key(0), _key(1)
+    with _p2p_pair(write_enabled=True) as pair:
+        sources = [pair.local_page(i) for i in range(2)]
+        pair.local_buf[:_PAGE] = 1
+        assert pair.store([resident], sources[:1]).is_successful()
+
+        pair.local_buf[:_PAGE] = 99
+        pair.local_buf[_PAGE : 2 * _PAGE] = 2
+        result = pair.store([resident, new], sources)
+        assert not result.is_successful()
+        assert result.succeeded_keys == frozenset({new})
+        assert result.bytes_transferred() == _PAGE
+        assert pair.peer_values([resident, new]) == [1, 2]
+
+
 def test_p2p_store_takes_over_an_abandoned_reservation_after_the_write_ttl() -> None:
     key = _key(0)
     with _p2p_pair(write_enabled=True, peer_write_ttl_seconds=1) as pair:

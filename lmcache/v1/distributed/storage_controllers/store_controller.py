@@ -24,7 +24,11 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey, is_l1_only
 from lmcache.v1.distributed.config import EvictionConfig
 from lmcache.v1.distributed.error import L1Error
-from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
+from lmcache.v1.distributed.internal_api import (
+    L1ManagerInterface,
+    L1ManagerListener,
+    L2StoreResult,
+)
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
 from lmcache.v1.distributed.storage_controller import StorageControllerInterface
 from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
@@ -197,11 +201,8 @@ class InFlightStoreTask:
     """The subset of keys for which reserve_read succeeded
     (i.e., keys holding an L1 read lock that must be released)."""
 
-    l2_store_result: bool | None = None
-    """L2 outcome (True=success, False=failure, None=still in flight)."""
-
-    l2_bytes_transferred: int = 0
-    """Bytes actually transferred by the adapter for this task."""
+    l2_store_result: L2StoreResult | None = None
+    """L2 outcome, or None while the task is still in flight."""
 
 
 # Main class
@@ -853,8 +854,7 @@ class StoreController(StorageControllerInterface):
                         adapter_index,
                     )
                     continue
-                task.l2_store_result = result.is_successful()
-                task.l2_bytes_transferred = result.bytes_transferred()
+                task.l2_store_result = result
 
     def _advance_request(
         self,
@@ -864,20 +864,21 @@ class StoreController(StorageControllerInterface):
         """State-transition dispatcher. Delegate to ``_finalize_store``
         once the L2 outcome has been recorded by
         ``_drain_l2_store_completions``."""
-        if task.l2_store_result is None:
+        result = task.l2_store_result
+        if result is None:
             return
-        self._finalize_store(task_key, task)
+        self._finalize_store(task_key, task, result)
 
     def _finalize_store(
         self,
         task_key: tuple[int, L2TaskId],
         task: InFlightStoreTask,
+        result: L2StoreResult,
     ) -> None:
-        """Release read locks, publish completion, apply policy L1 deletions
-        on success, and remove the tracking entry."""
+        """Release read locks, publish completion, and offer confirmed keys
+        to the deletion policy."""
         adapter_index, task_id = task_key
         l1_mgr = self._l1_manager
-        success = task.l2_store_result
 
         l1_mgr.finish_read(task.read_locked_keys)
         if self._budget_deadlines.pop(task_key, None) is not None:
@@ -886,46 +887,40 @@ class StoreController(StorageControllerInterface):
         self._status_in_flight_count -= 1
 
         l2_name = self._adapter_descriptors[adapter_index].type_name
+        confirmed = result.succeeded_keys
+        if confirmed is not None:
+            succeeded_keys = [key for key in task.keys if key in confirmed]
+        else:
+            succeeded_keys = task.keys if result.is_successful() else []
         completion_meta: dict[str, object] = {
             "adapter_index": adapter_index,
             "task_id": task_id,
             "l2_name": l2_name,
-            "bytes_transferred": task.l2_bytes_transferred,
+            "bytes_transferred": result.bytes_transferred(),
+            "succeeded_count": len(succeeded_keys),
+            "failed_count": len(task.keys) - len(succeeded_keys),
         }
-        if success:
-            self._event_bus.publish(
-                Event(
-                    event_type=EventType.L2_STORE_COMPLETED,
-                    metadata={
-                        **completion_meta,
-                        "succeeded_count": len(task.keys),
-                        "failed_count": 0,
-                        "key_count_per_salt": Counter(k.cache_salt for k in task.keys),
-                    },
-                )
+        if succeeded_keys:
+            completion_meta["key_count_per_salt"] = Counter(
+                key.cache_salt for key in succeeded_keys
             )
+        self._event_bus.publish(
+            Event(event_type=EventType.L2_STORE_COMPLETED, metadata=completion_meta)
+        )
+        if succeeded_keys:
             logger.debug(
-                "L2 store task %d completed: adapter %d, %d keys.",
+                "L2 store task %d completed: adapter %d confirmed %d of %d keys.",
                 task_id,
                 adapter_index,
+                len(succeeded_keys),
                 len(task.keys),
             )
             delete_keys = self._policy.select_l1_deletions(
-                task.keys, self._adapter_descriptors[adapter_index]
+                succeeded_keys, self._adapter_descriptors[adapter_index]
             )
             if delete_keys:
                 self._delete_from_l1(delete_keys)
         else:
-            self._event_bus.publish(
-                Event(
-                    event_type=EventType.L2_STORE_COMPLETED,
-                    metadata={
-                        **completion_meta,
-                        "succeeded_count": 0,
-                        "failed_count": len(task.keys),
-                    },
-                )
-            )
             logger.warning(
                 "Store task %d to adapter %d failed for keys: %s",
                 task_id,

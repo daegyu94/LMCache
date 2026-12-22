@@ -441,19 +441,26 @@ def test_store_failure_at_any_stage_fails_task_and_releases_temps(
     assert l1_usage(l1) == baseline
 
 
-def test_store_success_reports_inner_bytes_and_releases_temps(
+@pytest.mark.parametrize("partial", [False, True])
+def test_store_reports_inner_result_and_releases_temps(
     l1: DramL1Manager,
     inner: FakeInnerAdapter,
     serde: FakeSerde,
     wrapper: SerdeL2AdapterWrapper,
+    partial: bool,
 ) -> None:
     keys, objs = commit_objects(l1, 2)
     baseline = l1_usage(l1)
+    if partial:
+        inner.store_result = L2StoreResult(
+            False, INNER_STORED_BYTES, succeeded_keys=frozenset({keys[0]})
+        )
 
     task_id = wrapper.submit_store_task(keys, objs)
 
     result = wait_for_store_result(wrapper, task_id)
-    assert result.is_successful()
+    assert result.is_successful() is not partial
+    assert result.succeeded_keys == (frozenset({keys[0]}) if partial else None)
     assert result.bytes_transferred() == INNER_STORED_BYTES
     assert serde.serialize_calls == [keys]
     assert inner.store_calls == [keys]

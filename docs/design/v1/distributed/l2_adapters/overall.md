@@ -70,16 +70,8 @@ pop_completed_store_tasks() -> dict[L2TaskId, L2StoreResult]
 
 - **Caller provides buffers:** The `objects` list contains `MemoryObj` references
   managed by the caller (StoreController holds L1 read locks on them).
-- **Coarse-grained errors:** A store task either fully succeeds or fully fails.
-  The completion dict maps each task id to an `L2StoreResult`
-  (`lmcache.v1.distributed.internal_api.L2StoreResult`) that encodes both
-  the success flag and the bytes actually transferred. Use
-  `result.is_successful()` to check the outcome and
-  `result.bytes_transferred()` to read the real byte count written to L2
-  (always `0` on failure). Adapters that fast-path duplicate keys (e.g.
-  skip the write when the key already exists in the backend) should
-  report the real, non-skipped byte count here so the L2 throughput
-  histogram reflects actual work — not submitted-but-skipped bytes.
+- **Store outcomes:** The completion dict maps each task ID to an `L2StoreResult`. Use `result.is_successful()` to check for full success and `result.succeeded_keys` to read the confirmed subset when an adapter reports partial success. A `None` subset indicates a task-level outcome. The controller uses the confirmed keys for completion metrics and passes them to the L1 deletion policy.
+- **Store bytes:** `result.bytes_transferred()` counts bytes written for successful keys. An adapter that skips a write for an existing key reports zero bytes for that key, so throughput reflects the writes it performed.
 - **Pop semantics:** `pop_completed_store_tasks()` drains all completed tasks.
   Each task appears exactly once.
 
