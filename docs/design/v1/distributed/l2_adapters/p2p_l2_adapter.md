@@ -70,17 +70,22 @@ binds each placeholder to the key's reservation through the
 ## Lifecycle
 
 ```
-lookup-and-lock  → query (addresses)  → load (RDMA read)  → unlock
+lookup-and-lock (addresses)  → load (RDMA read)  → unlock
+        └─ not finished yet → query (addresses) ─┘
 ```
 
-1. **lookup-and-lock** — send `P2P_LOOKUP_AND_LOCK([keys, group_layout_descs])` to the
+1. **lookup-and-lock** — send
+   `P2P_LOOKUP_AND_LOCK([keys, group_layout_descs, return_addresses])` to the
    peer; it read-locks every L1-resident key (sparse; gaps allowed) and
-   returns a task id.
-2. **query** — `P2P_QUERY_LOOKUP_RESULTS(task_id)`, sent as soon as the
-   lookup is acknowledged; once ready the peer returns one
-   `TransferChannelAddress` per key (invalid offset for keys it did not
-   lock). The adapter stashes the valid addresses keyed by `ObjectKey` and
+   returns a task id. With `return_addresses` set, a lookup that has already
+   finished also returns its result: one `TransferChannelAddress` per key
+   (invalid offset for keys it did not lock). An L1-only lookup finishes on
+   the handler's thread, so it always takes this path and costs one round
+   trip. The adapter stashes the valid addresses keyed by `ObjectKey` and
    reports a found/not-found `Bitmap` to the prefetch controller.
+2. **query** — only when the reply carries no addresses:
+   `P2P_QUERY_LOOKUP_RESULTS(task_id)`, sent as soon as the lookup is
+   acknowledged, returns the same address list once it is ready.
 3. **load** — for the found keys, translate the local destination objects'
    `(shm_offset, shm_byte_length)` into transfer-channel addresses, pair them
    with the stashed remote addresses, and issue `submit_read`. `query_load_result`
@@ -104,9 +109,9 @@ RPC futures run a done-callback on the gRPC channel's thread (or on the
 sending thread when the call is already done):
 
 ```
-submit_lookup_and_lock_task ──► P2P_LOOKUP_AND_LOCK ──ack──► P2P_QUERY_LOOKUP_RESULTS
-  (returns at once)                                              │ addresses
-                                                                 ▼
+submit_lookup_and_lock_task ──► P2P_LOOKUP_AND_LOCK ──no addresses──► P2P_QUERY_LOOKUP_RESULTS
+  (returns at once)                    │ addresses                        │ addresses
+                                       ▼                                  ▼
                                      store addresses, signal the lookup event fd
 ```
 
@@ -136,7 +141,8 @@ shared with those callbacks and guarded by a lock. Failures stay bounded:
 The lookup RPC fails fast instead of waiting for a connection and has the
 ~3 s deadline, so lookups no longer pile up behind a peer that is down:
 waiting for a connection, they were all sent, and read-locked their keys
-until the peer's read TTL, when the peer came back. The query still waits
+until the peer's read TTL, when the peer came back. That deadline also covers the
+addresses in the reply, whatever `lookup_timeout_s` is. A query still waits
 for a connection and has no deadline: it is only sent after the peer acked,
 so a short connection drop delays it instead of losing the result, and the
 peer hands a result out once, so a reply after a deadline would be lost
@@ -164,9 +170,10 @@ all-zero `Bitmap` (treated as a miss) unless its result already arrived, in
 which case the result is used so the peer's read locks are released normally
 (a reply arriving after the expiring poll is dropped, and those locks expire
 with the peer's lock TTL). The same holds whenever the peer may have locked
-keys the requester never learns: an ack that lands after its deadline, or a
-lookup whose result query failed twice. The requester cannot unlock keys it
-does not know were locked, so those locks also expire by TTL. A load past its deadline returns an all-zero
+keys the requester never learns: a lookup reply that is lost or lands after its
+deadline, or a lookup whose result query failed twice. The requester cannot
+unlock keys it does not know were locked, so those locks also expire by TTL.
+A load past its deadline returns an all-zero
 `Bitmap` (treated as a failure). The prefetch controller then trims
 those keys as if the peer never had them.
 
@@ -174,6 +181,15 @@ On the owner, `P2P_LOOKUP_AND_LOCK` drops finished lookups older than
 `--p2p-lookup-timeout` that the requester never queried, scanning at most once
 per timeout. Their read locks are
 left to expire by TTL; a late query gets `None` and counts as a miss.
+
+### Mixed versions
+
+Peers of different versions work together. A requester without
+`return_addresses` sends it unset, so the owner keeps the task for its query. An
+owner that does not know the field replies with a task id only, so the requester
+queries. The flag is needed because a result is handed out once: addresses
+returned to a requester that ignores them would leave the keys locked until the
+TTL and its query unanswered.
 
 ## Store
 

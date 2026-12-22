@@ -89,12 +89,17 @@ class _FakeOwner:
         self._next_task = 0
 
     def p2p_lookup_and_lock(
-        self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
+        self,
+        keys: list[ObjectKey],
+        group_layout_descs: dict[int, MemoryLayoutDesc],
+        return_addresses: bool = False,
     ) -> _Future:
         task_id = self._next_task
         self._next_task += 1
         self._lookups[task_id] = keys
-        return _Future(task_id)
+        if not return_addresses:
+            return _Future((task_id, None))
+        return _Future((task_id, self.p2p_query_lookup_results(task_id).result()))
 
     def p2p_query_lookup_results(self, task_id: int) -> _Future:
         addresses = []

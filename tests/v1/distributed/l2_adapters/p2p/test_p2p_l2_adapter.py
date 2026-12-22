@@ -153,7 +153,7 @@ def _lock_on_peer(
         TransferChannelAddress(offset=100 * (i + 1), size=size)
         for i, size in enumerate(sizes)
     ]
-    req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=1)
+    req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=(1, None))
     req_client.p2p_query_lookup_results.return_value = _FakeFuture(value=addresses)
     task_id = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
     bitmap = adapter.query_lookup_and_lock_result(task_id)
@@ -428,7 +428,7 @@ def test_base_contract_hook_order_and_one_lookup_result_per_lookup() -> None:
     log: list[str] = []
     req_client = MagicMock(spec=P2PClient)
     req_client.close.side_effect = lambda: log.append("rpc-closed")
-    req_client.p2p_lookup_and_lock.return_value = _FakeFuture(9)
+    req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=(9, None))
     with (
         patch.object(p2p_mod, "P2PClient", return_value=req_client),
         patch.object(p2p_mod, "PeriodicEventNotifier") as periodic,
@@ -513,7 +513,7 @@ def test_lookup_forwards_group_layout_descs_and_returns_addresses():
         TransferChannelAddress(offset=-1, size=0),  # not found on peer
     ]
     with _adapter() as (adapter, req_client, _tc_ctx, _tc, _notifier):
-        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=42)
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=(42, None))
         req_client.p2p_query_lookup_results.return_value = _FakeFuture(value=addresses)
 
         group_layout_descs = {0: _LAYOUT}
@@ -521,7 +521,9 @@ def test_lookup_forwards_group_layout_descs_and_returns_addresses():
 
         # The real group_layout_descs dict is forwarded into the lookup
         # payload.
-        req_client.p2p_lookup_and_lock.assert_called_once_with(keys, group_layout_descs)
+        req_client.p2p_lookup_and_lock.assert_called_once_with(
+            keys, group_layout_descs, return_addresses=True
+        )
         assert req_client.p2p_lookup_and_lock.call_args.args[1] is group_layout_descs
 
         bitmap = adapter.query_lookup_and_lock_result(task_id)
@@ -547,7 +549,7 @@ def test_lookup_query_not_ready_then_ready():
                 _FakeFuture(value=addresses),  # second pulse
             ]
         )
-        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=7)
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=(7, None))
         req_client.p2p_query_lookup_results.side_effect = lambda _task_id: next(
             responses
         )
@@ -583,7 +585,7 @@ def test_lookup_deadline_expired_yields_miss():
         _notifier,
     ):
         # Lookup id resolves, but the query is never ready before the deadline.
-        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=7)
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=(7, None))
         task_id = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
         time.sleep(0.02)
         bitmap = adapter.query_lookup_and_lock_result(task_id)
@@ -604,7 +606,7 @@ def test_lookup_result_signals_the_lookup_fd_without_polling():
         lookup_fd = adapter.get_lookup_and_lock_event_fd()
         req_client.p2p_query_lookup_results.assert_not_called()
 
-        ack.resolve(value=7)
+        ack.resolve(value=(7, None))
         req_client.p2p_query_lookup_results.assert_called_once_with(7)
         assert not _fd_ready(lookup_fd)
 
@@ -612,6 +614,28 @@ def test_lookup_result_signals_the_lookup_fd_without_polling():
         assert _fd_ready(lookup_fd, timeout_s=1.0)
         bitmap = adapter.query_lookup_and_lock_result(task_id)
         assert bitmap is not None and bitmap.test(0) is True
+
+
+def test_addresses_in_the_lookup_reply_complete_the_lookup_without_a_query():
+    """A reply that carries the addresses signals the fd and is the result."""
+    keys = [_key(0), _key(1)]
+    addresses = [
+        TransferChannelAddress(offset=100, size=10),
+        TransferChannelAddress(offset=-1, size=0),
+    ]
+    ack = _PendingFuture()
+    with _adapter() as (adapter, req_client, *_):
+        req_client.p2p_lookup_and_lock.return_value = ack
+        task_id = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
+        lookup_fd = adapter.get_lookup_and_lock_event_fd()
+        assert not _fd_ready(lookup_fd)
+
+        ack.resolve(value=(7, addresses))
+        assert _fd_ready(lookup_fd, timeout_s=1.0)
+        bitmap = adapter.query_lookup_and_lock_result(task_id)
+        assert bitmap is not None and bitmap.get_indices_list() == [0]
+        req_client.p2p_query_lookup_results.assert_not_called()
+        req_client.p2p_unlock_objects.assert_not_called()
 
 
 def test_lookup_submit_does_not_wait_for_the_peer():
@@ -656,22 +680,26 @@ def test_failed_lookup_ack_yields_miss_and_signals():
         req_client.p2p_query_lookup_results.assert_not_called()
 
 
-def test_lookup_completions_after_close_are_ignored():
-    """RPC completions that land after close neither raise nor signal."""
+@pytest.mark.parametrize(
+    "addresses", [None, [TransferChannelAddress(offset=100, size=10)]]
+)
+def test_lookup_completions_after_close_are_ignored(addresses):
+    """RPC completions that land after close neither raise nor send an RPC."""
     ack = _PendingFuture()
     with _adapter() as (adapter, req_client, _tc_ctx, _tc, _notifier):
         req_client.p2p_lookup_and_lock.return_value = ack
         adapter.submit_lookup_and_lock_task([_key(0)], {0: _LAYOUT})
         adapter.close()
-        ack.resolve(value=7)
+        ack.resolve(value=(7, addresses))
         req_client.p2p_query_lookup_results.assert_not_called()
+        req_client.p2p_unlock_objects.assert_not_called()
 
 
 def test_unanswered_query_is_a_miss_at_the_lookup_deadline():
     """A result query whose reply never arrives is not sent again; the lookup
     deadline turns it into a miss."""
     with _adapter(lookup_timeout_s=0.05) as (adapter, req_client, *_):
-        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=7)
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=(7, None))
         req_client.p2p_query_lookup_results.return_value = _PendingFuture()
         task_id = adapter.submit_lookup_and_lock_task([_key(0)], {0: _LAYOUT})
         assert adapter.query_lookup_and_lock_result(task_id) is None
@@ -703,7 +731,7 @@ def test_result_that_landed_before_the_deadline_poll_is_used():
     keys = [_key(0)]
     addresses = [TransferChannelAddress(offset=100, size=10)]
     with _adapter(lookup_timeout_s=0.05) as (adapter, req_client, *_):
-        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=7)
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=(7, None))
         req_client.p2p_query_lookup_results.return_value = _FakeFuture(value=addresses)
         task_id = adapter.submit_lookup_and_lock_task(keys, {0: _LAYOUT})
         time.sleep(0.1)
@@ -716,7 +744,7 @@ def test_result_after_the_deadline_miss_is_dropped():
     ignored: no error, and the finished task stays finished."""
     query = _PendingFuture()
     with _adapter(lookup_timeout_s=0.05) as (adapter, req_client, *_):
-        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=7)
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=(7, None))
         req_client.p2p_query_lookup_results.return_value = query
         task_id = adapter.submit_lookup_and_lock_task([_key(0)], {0: _LAYOUT})
         time.sleep(0.1)
@@ -730,7 +758,7 @@ def test_second_failed_query_yields_miss():
     """One failed result query is retried; a second failure is a miss."""
     keys = [_key(0)]
     with _adapter() as (adapter, req_client, _tc_ctx, _tc, _notifier):
-        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=7)
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=(7, None))
         req_client.p2p_query_lookup_results.return_value = _FakeFuture(
             exc=RuntimeError("peer rejected the RPC")
         )
@@ -1203,7 +1231,7 @@ def test_second_failed_query_signals_the_lookup_fd():
     first, second = _PendingFuture(), _PendingFuture()
     failure = RuntimeError("peer rejected the RPC")
     with _adapter() as (adapter, req_client, *_):
-        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=7)
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=(7, None))
         req_client.p2p_query_lookup_results.side_effect = [first, second]
         task_id = adapter.submit_lookup_and_lock_task([_key(0)], {0: _LAYOUT})
         lookup_fd = adapter.get_lookup_and_lock_event_fd()
@@ -1222,7 +1250,7 @@ def test_replies_from_another_thread_resolve_each_lookup_once():
     replies: queue.SimpleQueue = queue.SimpleQueue()
 
     def rpc(value):
-        def call(*_args):
+        def call(*_args, **_kwargs):
             future: MessagingFuture = MessagingFuture()
             replies.put((future, value))
             return future
@@ -1234,7 +1262,7 @@ def test_replies_from_another_thread_resolve_each_lookup_once():
             reply[0].set_result(reply[1])
 
     with _adapter() as (adapter, req_client, *_):
-        req_client.p2p_lookup_and_lock.side_effect = rpc(7)
+        req_client.p2p_lookup_and_lock.side_effect = rpc((7, None))
         req_client.p2p_query_lookup_results.side_effect = rpc(addresses)
         thread = threading.Thread(target=transport)
         thread.start()
@@ -1447,7 +1475,7 @@ def test_unlock_keeps_the_address_another_lookup_of_the_key_loads_from():
     key = _key(0)
     address = TransferChannelAddress(offset=100, size=10)
     with _adapter() as (adapter, req_client, _tc_ctx, tc_client, _notifier):
-        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=7)
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(value=(7, None))
         req_client.p2p_query_lookup_results.return_value = _FakeFuture(value=[address])
         for _ in range(2):
             task_id = adapter.submit_lookup_and_lock_task([key], {0: _LAYOUT})
@@ -1480,7 +1508,7 @@ def test_unacknowledged_peer_is_skipped_until_a_probe_is_answered(ack_error):
         req_client.p2p_lookup_and_lock.side_effect = [
             first_ack,
             straggler_ack,
-            _FakeFuture(value=7),
+            _FakeFuture(value=(7, None)),
         ]
         req_client.p2p_query_lookup_results.return_value = _FakeFuture(value=addresses)
         req_client.probe.side_effect = probes
@@ -1551,7 +1579,7 @@ def test_one_error_log_per_outage(ack_error, caplog, monkeypatch):
     acks: list[_PendingFuture] = []
     probes: list[_PendingFuture] = []
 
-    def send_lookup(*_args) -> _PendingFuture:
+    def send_lookup(*_args, **_kwargs) -> _PendingFuture:
         acks.append(_PendingFuture())
         return acks[-1]
 
@@ -1590,7 +1618,7 @@ def test_one_error_log_per_outage(ack_error, caplog, monkeypatch):
             submit()  # probe again
             probes[-1].resolve()  # the peer is back
             task_id = submit()
-            acks[-1].resolve(value=7)
+            acks[-1].resolve(value=(7, None))
             assert adapter.query_lookup_and_lock_result(task_id).popcount() == 1
             assert errors() == outage
 

@@ -79,7 +79,7 @@ def _adapter(
     tc_ctx: MagicMock | None = None,
 ):
     req_client = MagicMock(spec=P2PClient)
-    req_client.p2p_lookup_and_lock.return_value = _FakeFuture(7)
+    req_client.p2p_lookup_and_lock.return_value = _FakeFuture((7, None))
     req_client.p2p_unlock_objects.return_value = _FakeFuture(None)
     if tc_ctx is None:
         tc_ctx = MagicMock()

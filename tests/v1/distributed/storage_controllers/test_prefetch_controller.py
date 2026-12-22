@@ -2754,14 +2754,12 @@ def _peer_client(behavior: str, num_keys: int) -> MagicMock:
         client.p2p_lookup_and_lock.return_value = _PeerFuture(pending=True)
     elif behavior == "ack_fails":
         client.p2p_lookup_and_lock.return_value = _PeerFuture(exc=failure)
-    else:
-        client.p2p_lookup_and_lock.return_value = _PeerFuture(value=7)
-    if behavior == "query_fails":
+    elif behavior == "query_fails":
+        client.p2p_lookup_and_lock.return_value = _PeerFuture(value=(7, None))
         client.p2p_query_lookup_results.return_value = _PeerFuture(exc=failure)
     else:
-        client.p2p_query_lookup_results.return_value = _PeerFuture(
-            value=[TransferChannelAddress(offset=i, size=1) for i in range(num_keys)]
-        )
+        addresses = [TransferChannelAddress(offset=i, size=1) for i in range(num_keys)]
+        client.p2p_lookup_and_lock.return_value = _PeerFuture(value=(7, addresses))
     client.p2p_unlock_objects.return_value = _PeerFuture()
     return client
 
@@ -2850,8 +2848,8 @@ class TestP2PPeerFailures:
                 ctrl.stop()
         assert all(row_bits(r) == [0, 1, 2, 3] for r in results)
         for client in clients:
-            # Each answered query read-locked every key on that peer.
-            locked = client.p2p_query_lookup_results.call_count * len(keys)
+            # Each answered lookup read-locked every key on that peer.
+            locked = client.p2p_lookup_and_lock.call_count * len(keys)
             unlocked = sum(
                 len(call.args[0]) for call in client.p2p_unlock_objects.call_args_list
             )

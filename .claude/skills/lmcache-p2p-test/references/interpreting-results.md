@@ -4,7 +4,7 @@
 maximum (`floor(prompt_tokens / 256) x 256 / prompt_tokens`, about 0.98 for 7k tokens);
 identical outputs in basic_test; peer TTFT well below the warm (cold) TTFT at the same
 concurrency (2-5x on H200 for 7k-23k-token prompts); `l2_load_completed{l2_name="p2p"}`
-growing on the reading node and `active_p2p_lookup_jobs` briefly non-zero on the serving node.
+growing on the reading node.
 
 **Hit ratio below the maximum, 0 errors.** Read
 `lmcache_mp_l2_prefetch_failure_chunks_total{reason}`:

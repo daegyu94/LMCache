@@ -117,7 +117,7 @@ def test_lookup_and_lock_submits_l1_only_and_returns_task_id():
     keys = [_make_key(0), _make_key(1)]
     layout = _make_layout_desc()
     group_layout_descs = {0: layout}
-    task_id = controller.p2p_lookup_and_lock(keys, group_layout_descs)
+    task_id, _ = controller.p2p_lookup_and_lock(keys, group_layout_descs)
 
     assert task_id == 0
     (spec,), _kwargs = ctx.storage_manager.submit_prefetch_task.call_args
@@ -130,7 +130,7 @@ def test_lookup_and_lock_submits_l1_only_and_returns_task_id():
     assert spec.allowed_l2_memory_tags == frozenset()
     assert spec.fetching_policy == "full"
     # A second call gets a distinct id.
-    assert controller.p2p_lookup_and_lock(keys, group_layout_descs) == 1
+    assert controller.p2p_lookup_and_lock(keys, group_layout_descs) == (1, None)
 
 
 def test_lookup_and_lock_rows_in_first_seen_order() -> None:
@@ -209,7 +209,7 @@ def test_lookup_and_lock_uneven_rows_report_misses() -> None:
         _make_key(1, object_group_id=0),
         _make_key(2, object_group_id=1),
     ]
-    task_id = controller.p2p_lookup_and_lock(keys, layouts)
+    task_id, _ = controller.p2p_lookup_and_lock(keys, layouts)
     ctx.storage_manager.submit_prefetch_task.assert_not_called()
     assert controller.p2p_query_lookup_results(task_id) == [_INVALID] * 3
 
@@ -224,7 +224,7 @@ def test_lookup_and_lock_uneven_kv_rank_rows_report_misses() -> None:
         ObjectKey(chunk_hash=b"c1", model_name="m", kv_rank=0, object_group_id=0),
         ObjectKey(chunk_hash=b"c0", model_name="m", kv_rank=1, object_group_id=0),
     ]
-    task_id = controller.p2p_lookup_and_lock(keys, {0: _make_layout_desc()})
+    task_id, _ = controller.p2p_lookup_and_lock(keys, {0: _make_layout_desc()})
     ctx.storage_manager.submit_prefetch_task.assert_not_called()
     assert controller.p2p_query_lookup_results(task_id) == [_INVALID] * 3
 
@@ -234,7 +234,7 @@ def test_lookup_and_lock_key_without_layout_reports_miss():
     manager and resolves to a miss."""
     controller, ctx = _make_controller()
     ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(0)])
-    task_id = controller.p2p_lookup_and_lock(
+    task_id, _ = controller.p2p_lookup_and_lock(
         [_make_key(0, object_group_id=3)], {0: _make_layout_desc()}
     )
     ctx.storage_manager.submit_prefetch_task.assert_not_called()
@@ -247,9 +247,12 @@ def test_lookup_and_lock_empty_keys_completes_immediately():
     controller, ctx = _make_controller()
     ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(0)])
 
-    task_id = controller.p2p_lookup_and_lock([], {0: _make_layout_desc()})
+    layouts = {0: _make_layout_desc()}
+    task_id, _ = controller.p2p_lookup_and_lock([], layouts)
+    _, addresses = controller.p2p_lookup_and_lock([], layouts, return_addresses=True)
 
     ctx.storage_manager.submit_prefetch_task.assert_not_called()
+    assert addresses == []
     assert controller.p2p_query_lookup_results(task_id) == []
 
 
@@ -261,7 +264,7 @@ def test_query_lookup_results_builds_addresses_for_prefix():
     ctx.storage_manager.submit_prefetch_task.return_value = handle
 
     keys = [_make_key(0), _make_key(1), _make_key(2)]
-    task_id = controller.p2p_lookup_and_lock(keys, {0: _make_layout_desc()})
+    task_id, _ = controller.p2p_lookup_and_lock(keys, {0: _make_layout_desc()})
 
     ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(3, 2)])
     obj0 = MagicMock(shm_offset=100, shm_byte_length=10)
@@ -284,7 +287,7 @@ def test_query_lookup_results_builds_addresses_for_sparse_hits():
     ctx.storage_manager.submit_prefetch_task.return_value = handle
 
     keys = [_make_key(0), _make_key(1), _make_key(2)]
-    task_id = controller.p2p_lookup_and_lock(keys, {0: _make_layout_desc()})
+    task_id, _ = controller.p2p_lookup_and_lock(keys, {0: _make_layout_desc()})
 
     found = Bitmap(3)
     found.batched_set([0, 2])
@@ -318,7 +321,7 @@ def test_query_lookup_results_multi_group_addresses_in_request_order():
         _make_key(2, object_group_id=1),  # row 0 (group 1), col 1
         _make_key(3, object_group_id=0),  # row 1 (group 0), col 1
     ]
-    task_id = controller.p2p_lookup_and_lock(keys, layouts)
+    task_id, _ = controller.p2p_lookup_and_lock(keys, layouts)
 
     row_g1 = Bitmap(2)
     row_g1.set(1)  # keys[2] found
@@ -366,7 +369,7 @@ def test_query_lookup_results_interleaved_kv_ranks_in_request_order() -> None:
         key(b"c1", 1, 0),  # row (0, 1), col 1
         key(b"c1", 0, 1),  # row (1, 0), col 1
     ]
-    task_id = controller.p2p_lookup_and_lock(keys, layouts)
+    task_id, _ = controller.p2p_lookup_and_lock(keys, layouts)
     (spec,), _ = ctx.storage_manager.submit_prefetch_task.call_args
     assert [row.keys for row in spec.key_groups] == [
         [keys[0], keys[3]],
@@ -406,7 +409,9 @@ def test_query_lookup_results_exactly_once():
     ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
         total_requested_keys=1
     )
-    task_id = controller.p2p_lookup_and_lock([_make_key(0)], {0: _make_layout_desc()})
+    task_id, _ = controller.p2p_lookup_and_lock(
+        [_make_key(0)], {0: _make_layout_desc()}
+    )
 
     ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(1)])
 
@@ -429,13 +434,59 @@ def test_query_lookup_results_in_progress():
     ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
         total_requested_keys=1
     )
-    task_id = controller.p2p_lookup_and_lock([_make_key(0)], {0: _make_layout_desc()})
+    task_id, _ = controller.p2p_lookup_and_lock(
+        [_make_key(0)], {0: _make_layout_desc()}
+    )
 
     ctx.storage_manager.query_prefetch_status.return_value = None
     assert controller.p2p_query_lookup_results(task_id) is None
     # Job is still alive; status flips to done on the next poll.
     ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(1)])
     assert controller.p2p_query_lookup_results(task_id) is not None
+
+
+def test_a_finished_lookup_returns_its_addresses_and_leaves_no_job():
+    """With return_addresses, a lookup that finished at once is answered in
+    the lookup reply, which consumes the task."""
+    controller, ctx = _make_controller()
+    keys = [_make_key(0), _make_key(1)]
+    ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
+        total_requested_keys=2
+    )
+    found = Bitmap(2)
+    found.set(1)
+    ctx.storage_manager.query_prefetch_status.return_value = _result([found])
+    ctx.storage_manager.unsafe_read.return_value = (
+        [keys[1]],
+        [MagicMock(shm_offset=64, shm_byte_length=32)],
+    )
+
+    task_id, addresses = controller.p2p_lookup_and_lock(
+        keys, {0: _make_layout_desc()}, return_addresses=True
+    )
+
+    assert addresses == [_INVALID, TransferChannelAddress(offset=64, size=32)]
+    assert controller.report_status()["active_p2p_lookup_jobs"] == 0
+    assert controller.p2p_query_lookup_results(task_id) is None
+    # The requester holds the read locks now.
+    ctx.storage_manager.finish_read.assert_not_called()
+
+
+def test_an_unfinished_lookup_is_left_for_the_query():
+    """With return_addresses, a lookup still running returns no addresses and
+    the task id still answers a later query."""
+    controller, ctx = _make_controller()
+    ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
+        total_requested_keys=1
+    )
+    ctx.storage_manager.query_prefetch_status.return_value = None
+    task_id, addresses = controller.p2p_lookup_and_lock(
+        [_make_key(0)], {0: _make_layout_desc()}, return_addresses=True
+    )
+    assert addresses is None
+
+    ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(1)])
+    assert controller.p2p_query_lookup_results(task_id) == [_INVALID]
 
 
 class _FakeClock:
@@ -460,7 +511,7 @@ def test_abandoned_lookup_is_dropped_after_lookup_timeout(
         total_requested_keys=1
     )
     layouts = {0: _make_layout_desc()}
-    abandoned = controller.p2p_lookup_and_lock([_make_key(0)], layouts)
+    abandoned, _ = controller.p2p_lookup_and_lock([_make_key(0)], layouts)
 
     # Still within the timeout: a new lookup keeps the old job.
     clock.now += P2PConfig().lookup_timeout - 1

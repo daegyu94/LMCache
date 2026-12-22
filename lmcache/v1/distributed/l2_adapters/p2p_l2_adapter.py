@@ -8,13 +8,14 @@ channel. With ``write_enabled`` a store reserves buffers in the peer's L1,
 pushes the objects over the transfer channel and commits them. Without it a
 store is a no-op. The adapter never evicts or deletes on the peer.
 
-A lookup is two RPCs: ``p2p_lookup_and_lock`` returns the peer's task id and
-``p2p_query_lookup_results`` returns the addresses. Both are chained from the
-RPC completions: the lookup acknowledgement issues the query, and the query
-result signals the lookup event fd, so a lookup completes without waiting for
-a periodic pulse and the prefetch loop never blocks on a peer RPC. The
-transfer-channel read exposes no completion fd, so the load event fd (and a
-lookup whose result was not ready yet) is pulsed by the
+A lookup is one RPC when the peer finishes it at once, as it does when it
+serves from its L1 only: the ``p2p_lookup_and_lock`` reply carries the
+addresses. Otherwise the reply carries only the peer's task id and its callback
+sends ``p2p_query_lookup_results`` for the addresses. The callback that
+receives the addresses signals the lookup event fd, so a lookup completes
+without waiting for a periodic pulse and the prefetch loop never blocks on a
+peer RPC. The transfer-channel read exposes no completion fd, so the load event
+fd (and a lookup whose result was not ready yet) is pulsed by the
 ``PeriodicEventNotifier`` singleton and re-polled through ``query_*``; so is
 the store fd when writes are enabled. A store does not wait for a pulse to act
 on an RPC answer: the answer's callback moves the store on.
@@ -74,6 +75,9 @@ from lmcache.v1.transport.grpc.endpoint import parse_grpc_target
 logger = init_logger(__name__)
 
 _PERIODIC_NOTIFIER_INTERVAL_MS = 5
+
+# A ``p2p_lookup_and_lock`` reply: the peer's task id, and the addresses if ready.
+_LookupReply = tuple[int, list[TransferChannelAddress] | None]
 
 
 @dataclass
@@ -302,7 +306,7 @@ class _PeerHealth:
         with self._lock:
             self._closed = True
 
-    def observe(self, future: MessagingFuture[int]) -> None:
+    def observe(self, future: MessagingFuture[_LookupReply]) -> None:
         """Mark the peer if a lookup ack failed because it is unreachable.
 
         Args:
@@ -490,7 +494,9 @@ class PeerL2AdapterBase(L2AdapterInterface):
                 task.failed = True
                 self._lookup_efd.notify()
                 return task_id
-            future = self._req_client.p2p_lookup_and_lock(keys, group_layout_descs)
+            future = self._req_client.p2p_lookup_and_lock(
+                keys, group_layout_descs, return_addresses=True
+            )
             # Before _on_lookup_ack, which logs a failure only while healthy.
             future.add_done_callback(self._health.observe)
             future.add_done_callback(lambda fut: self._on_lookup_ack(task_id, fut))
@@ -608,8 +614,10 @@ class PeerL2AdapterBase(L2AdapterInterface):
         with its RPC resources, so teardown can be retried.
         """
 
-    def _on_lookup_ack(self, task_id: L2TaskId, future: MessagingFuture[int]) -> None:
-        """Record the peer task id and chain the result query.
+    def _on_lookup_ack(
+        self, task_id: L2TaskId, future: MessagingFuture[_LookupReply]
+    ) -> None:
+        """Store the addresses in the reply, or chain the result query.
 
         Runs when ``p2p_lookup_and_lock`` completes: on the gRPC channel's
         thread, or on the sending thread when the call is already done.
@@ -619,7 +627,7 @@ class PeerL2AdapterBase(L2AdapterInterface):
             future: The completed ``p2p_lookup_and_lock`` future.
         """
         try:
-            remote_task_id = future.result()
+            remote_task_id, addresses = future.result()
         # Any transport or server error must become a miss now: an error that
         # escapes the callback is only logged, leaving the task pending until
         # its ack deadline.
@@ -634,6 +642,10 @@ class PeerL2AdapterBase(L2AdapterInterface):
         with self._lookup_lock:
             task = self._lookup_tasks.get(task_id)
             if task is None or self._closed:
+                return
+            if addresses is not None:
+                task.addresses = addresses
+                self._lookup_efd.notify()
                 return
             task.remote_task_id = remote_task_id
             task.query_in_flight = True

@@ -333,7 +333,8 @@ class P2PController(DiscoverableModule, EngineModule):
         self,
         keys: list[ObjectKey],
         group_layout_descs: dict[int, MemoryLayoutDesc],
-    ) -> int:
+        return_addresses: bool = False,
+    ) -> tuple[int, list[TransferChannelAddress] | None]:
         """Submit a lookup and lock.
 
         Read-locks every L1-resident key (sparse; gaps allowed), not only
@@ -343,9 +344,15 @@ class P2PController(DiscoverableModule, EngineModule):
             keys: the list of object keys to look up and lock.
             group_layout_descs: memory layout of the objects, per object
                 group.
+            return_addresses: whether the requester takes the addresses from
+                this reply; if False it always queries the task.
 
         Returns:
-            A unique task id (int) for querying the lookup status later
+            A unique task id, and the lookup's addresses as
+            :meth:`p2p_query_lookup_results` returns them. The addresses are
+            None when they were not asked for or the lookup has not finished;
+            the requester then queries the task id. Otherwise the task is
+            already consumed.
         """
         # Scan at most once per lookup timeout; abandoned jobs live <= 2 timeouts.
         now = time.monotonic()
@@ -379,21 +386,25 @@ class P2PController(DiscoverableModule, EngineModule):
                 submit_time=time.monotonic(),
             )
 
-        with self._job_lock:
-            self._jobs[task_id] = _P2PLookupJob(
-                handle=handle,
-                keys=keys,
-                key_groups=key_groups,
-                submitted_at=time.monotonic(),
-            )
-
+        job = _P2PLookupJob(
+            handle=handle,
+            keys=keys,
+            key_groups=key_groups,
+            submitted_at=time.monotonic(),
+        )
         logger.debug(
             "P2P lookup submitted: task_id=%d, %d keys, %d requested",
             task_id,
             len(keys),
             handle.total_requested_keys,
         )
-        return task_id
+        if return_addresses:
+            result = self._ctx.storage_manager.query_prefetch_status(handle)
+            if result is not None:
+                return task_id, self._build_addresses(job, result.hit_cells)
+        with self._job_lock:
+            self._jobs[task_id] = job
+        return task_id, None
 
     @request_handler(HandlerType.BLOCKING)
     def p2p_query_lookup_results(
@@ -886,7 +897,7 @@ class P2PController(DiscoverableModule, EngineModule):
             logger.debug("Removed P2P adapter for peer %s", peer_id)
 
     def _active_job_count(self) -> int:
-        """Return the number of active P2P lookup jobs (thread-safe)."""
+        """Return the number of lookups waiting for a query (thread-safe)."""
         with self._job_lock:
             return len(self._jobs)
 
@@ -895,6 +906,6 @@ class P2PController(DiscoverableModule, EngineModule):
         _gauge = partial(register_gauge, "lmcache.mp_server")
         _gauge(
             "lmcache_mp.active_p2p_lookup_jobs",
-            "Number of active P2P lookup jobs",
+            "Number of P2P lookups waiting for the requester's query",
             self._active_job_count,
         )

@@ -31,10 +31,16 @@ message TransferChannelAddress {
 message P2pLookupAndLockRequest {
   repeated ObjectKey keys = 1;
   map<int64, MemoryLayoutDesc> group_layout_descs = 2;
+  // The requester reads P2pLookupAndLockResponse.addresses. A requester that
+  // predates that field leaves this unset and always queries the task.
+  bool return_addresses = 3;
 }
 
 message P2pLookupAndLockResponse {
   int64 task_id = 1;
+  // Set only when return_addresses was set and the lookup already finished;
+  // task_id is then consumed. When unset, query task_id for the addresses.
+  optional TransferChannelAddressList addresses = 2;
 }
 
 message P2pQueryLookupResultsRequest {

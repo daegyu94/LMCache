@@ -42,7 +42,7 @@ class TransferChannelAddress(_message.Message):
     def __init__(self, offset: _Optional[int] = ..., size: _Optional[int] = ...) -> None: ...
 
 class P2pLookupAndLockRequest(_message.Message):
-    __slots__ = ("keys", "group_layout_descs")
+    __slots__ = ("keys", "group_layout_descs", "return_addresses")
     class GroupLayoutDescsEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -52,15 +52,19 @@ class P2pLookupAndLockRequest(_message.Message):
         def __init__(self, key: _Optional[int] = ..., value: _Optional[_Union[MemoryLayoutDesc, _Mapping]] = ...) -> None: ...
     KEYS_FIELD_NUMBER: _ClassVar[int]
     GROUP_LAYOUT_DESCS_FIELD_NUMBER: _ClassVar[int]
+    RETURN_ADDRESSES_FIELD_NUMBER: _ClassVar[int]
     keys: _containers.RepeatedCompositeFieldContainer[ObjectKey]
     group_layout_descs: _containers.MessageMap[int, MemoryLayoutDesc]
-    def __init__(self, keys: _Optional[_Iterable[_Union[ObjectKey, _Mapping]]] = ..., group_layout_descs: _Optional[_Mapping[int, MemoryLayoutDesc]] = ...) -> None: ...
+    return_addresses: bool
+    def __init__(self, keys: _Optional[_Iterable[_Union[ObjectKey, _Mapping]]] = ..., group_layout_descs: _Optional[_Mapping[int, MemoryLayoutDesc]] = ..., return_addresses: bool = ...) -> None: ...
 
 class P2pLookupAndLockResponse(_message.Message):
-    __slots__ = ("task_id",)
+    __slots__ = ("task_id", "addresses")
     TASK_ID_FIELD_NUMBER: _ClassVar[int]
+    ADDRESSES_FIELD_NUMBER: _ClassVar[int]
     task_id: int
-    def __init__(self, task_id: _Optional[int] = ...) -> None: ...
+    addresses: TransferChannelAddressList
+    def __init__(self, task_id: _Optional[int] = ..., addresses: _Optional[_Union[TransferChannelAddressList, _Mapping]] = ...) -> None: ...
 
 class P2pQueryLookupResultsRequest(_message.Message):
     __slots__ = ("task_id",)

@@ -260,8 +260,9 @@ details. The handler scheduling contract is transport-neutral.
    * - ``P2P_LOOKUP_AND_LOCK``
      - BLOCKING
      - (P2P) Look up the given keys and read-lock the locally cached
-       prefix. Returns a task id which the caller passes to
-       ``P2P_QUERY_LOOKUP_RESULTS`` to poll for the transfer addresses.
+       prefix. Returns a task id and, when the caller asked for them
+       and the lookup has already finished, the transfer addresses.
+       Otherwise the caller passes the task id to ``P2P_QUERY_LOOKUP_RESULTS`` to poll for them.
        Served by ``P2PController`` (loaded unconditionally by
        ``_build_modules()``); whether this server also acts as a P2P
        client is controlled by ``--p2p-advertise-url`` -- see

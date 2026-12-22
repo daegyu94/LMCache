@@ -35,7 +35,7 @@ from lmcache.v1.transport.rpc import rpc_method
 T = TypeVar("T")
 LOOKUP_RPC_TIMEOUT_S = 3.0
 _lookup_request, _ = compile_request_codec_for_types(
-    pb.P2pLookupAndLockRequest, (list[ObjectKey], dict[int, MemoryLayoutDesc])
+    pb.P2pLookupAndLockRequest, (list[ObjectKey], dict[int, MemoryLayoutDesc], bool)
 )
 _unlock_request, _ = compile_request_codec_for_types(
     pb.P2pUnlockObjectsRequest, (list[ObjectKey],)
@@ -45,6 +45,9 @@ _reserve_write_request, _ = compile_request_codec_for_types(
 )
 _finish_write_request, _ = compile_request_codec_for_types(
     pb.P2pFinishWriteRequest, (list[ObjectKey], list[bool])
+)
+_lookup_result = compile_response_decoder_for_type(
+    pb.P2pLookupAndLockResponse, tuple[int, list[TransferChannelAddress] | None]
 )
 _query_result = compile_response_decoder_for_type(
     pb.P2pQueryLookupResultsResponse, list[TransferChannelAddress] | None
@@ -101,15 +104,29 @@ class P2PClient:
 
     @rpc_method
     def p2p_lookup_and_lock(
-        self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
-    ) -> MessagingFuture[int]:
-        """Submit peer keys and group layouts; return the lookup task ID."""
+        self,
+        keys: list[ObjectKey],
+        group_layout_descs: dict[int, MemoryLayoutDesc],
+        return_addresses: bool = False,
+    ) -> MessagingFuture[tuple[int, list[TransferChannelAddress] | None]]:
+        """Look up and read-lock keys on the peer.
+
+        Args:
+            keys: Keys to look up.
+            group_layout_descs: Memory layout per object group.
+            return_addresses: Ask for the addresses in this reply.
+
+        Returns:
+            A future of the task ID and the addresses. None addresses mean the
+            task must be queried: the lookup is still running, they were not
+            asked for, or the peer predates ``return_addresses``.
+        """
         return _future(
             self._stub.P2PLookupAndLock.future(
-                _lookup_request((keys, group_layout_descs), {}),
+                _lookup_request((keys, group_layout_descs, return_addresses), {}),
                 timeout=LOOKUP_RPC_TIMEOUT_S,
             ),
-            lambda reply: int(reply.task_id),
+            _lookup_result,
         )
 
     @rpc_method
@@ -167,7 +184,7 @@ class P2PClient:
         """
         return _future(
             self._stub.P2PLookupAndLock.future(
-                _lookup_request(([], {}), {}),
+                _lookup_request(([], {}, True), {}),
                 wait_for_ready=True,
                 timeout=LOOKUP_RPC_TIMEOUT_S,
             ),

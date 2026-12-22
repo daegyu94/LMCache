@@ -204,11 +204,14 @@ def test_independent_peer_channel(
     class Peer(P2PController):
         @request_handler(HandlerType.BLOCKING)
         def p2p_lookup_and_lock(
-            self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
-        ) -> int:
-            assert keys == [ObjectKey(b"chunk", "model", 0)]
+            self,
+            keys: list[ObjectKey],
+            group_layout_descs: dict[int, MemoryLayoutDesc],
+            return_addresses: bool = False,
+        ) -> tuple[int, list[TransferChannelAddress] | None]:
+            assert keys in ([], [ObjectKey(b"chunk", "model", 0)])
             assert group_layout_descs == layouts
-            return 41
+            return 41, addresses[: len(keys)] if return_addresses else None
 
         @request_handler(HandlerType.BLOCKING)
         def p2p_query_lookup_results(
@@ -282,7 +285,13 @@ def test_independent_peer_channel(
     unauthorized = P2PClient(peer_url, api_key="wrong")
     try:
         assert worker_client.noop().result(5) == "worker"
-        assert client.p2p_lookup_and_lock(keys, layouts).result(5) == 41
+        # A requester that predates return_addresses sends it unset.
+        assert client.p2p_lookup_and_lock(keys, layouts).result(5) == (41, None)
+        assert client.p2p_lookup_and_lock(keys, layouts, True).result(5) == (
+            41,
+            addresses,
+        )
+        assert client.p2p_lookup_and_lock([], layouts, True).result(5) == (41, [])
         assert client.p2p_query_lookup_results(0).result(5) is None
         assert client.p2p_query_lookup_results(41).result(5) == addresses
         assert client.p2p_unlock_objects(keys).result(5) is None
@@ -323,12 +332,13 @@ class _FakePeer(p2p_service_pb2_grpc.P2PServiceServicer):
     def __init__(self) -> None:
         self.lookups = threading.Event()
         self.queries = threading.Event()
+        self.lookup_reply = p2p_service_pb2.P2pLookupAndLockResponse(task_id=7)
         self.lookups.set()
         self.queries.set()
 
     def P2PLookupAndLock(self, request: Any, context: Any) -> Any:
         self.lookups.wait()
-        return p2p_service_pb2.P2pLookupAndLockResponse(task_id=7)
+        return self.lookup_reply
 
     def P2PQueryLookupResults(self, request: Any, context: Any) -> Any:
         self.queries.wait()
@@ -387,6 +397,18 @@ def test_lookup_fails_at_the_deadline(
     start_peer()
     with pytest.raises(MPRequestError, match="DEADLINE_EXCEEDED"):
         client.p2p_lookup_and_lock(_KEYS, _LAYOUTS).result(5)
+
+
+def test_absent_addresses_differ_from_an_empty_address_list(
+    client: P2PClient, peer: tuple[_FakePeer, Callable[[], None]]
+) -> None:
+    """A task id alone (a peer that predates return_addresses, or an unfinished
+    lookup) must be queried; an empty list is a finished lookup of no keys."""
+    fake, start_peer = peer
+    start_peer()
+    assert client.p2p_lookup_and_lock(_KEYS, _LAYOUTS, True).result(5) == (7, None)
+    fake.lookup_reply.addresses.SetInParent()
+    assert client.p2p_lookup_and_lock([], {}, True).result(5) == (7, [])
 
 
 def test_query_waits_for_the_peer(

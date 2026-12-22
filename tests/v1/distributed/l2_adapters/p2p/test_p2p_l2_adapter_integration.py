@@ -214,6 +214,7 @@ class _Peer:
 
     sm: StorageManager
     l1: L1ManagerInterface
+    controller: P2PController
     mq_url: str
     tc_url: str
 
@@ -255,7 +256,7 @@ def _peer_side(
             instance_id="peer",
         )
         peer_mq_url, request_server = _start_p2p_request_server(controller)
-        yield _Peer(peer_sm, peer_l1, peer_mq_url, peer_tc_url)
+        yield _Peer(peer_sm, peer_l1, controller, peer_mq_url, peer_tc_url)
     finally:
         if request_server is not None:
             request_server.close()
@@ -568,9 +569,9 @@ def test_p2p_store_policy_keeps_objects_local_until_the_usage_threshold() -> Non
 
 
 def test_a_real_peer_answers_the_probe_without_locking() -> None:
-    """The probe (a lookup of no keys and its query) completes on a real
-    peer and takes no read lock, while a lookup of the same resident key
-    does."""
+    """The probe (a lookup of no keys) completes on a real peer and takes no
+    read lock, while a lookup of the same resident key does. Neither leaves a
+    job on the peer: both are answered in the lookup reply."""
     keys = [_key(0)]
     with _peer_side() as peer:
         reserved, owners = peer.sm.reserve_write(keys, _LAYOUT)
@@ -580,8 +581,11 @@ def test_a_real_peer_answers_the_probe_without_locking() -> None:
             assert client.probe().result(5) is None
             assert peer.l1.report_status()["read_locked_count"] == 0
 
-            task_id = client.p2p_lookup_and_lock(keys, {0: _LAYOUT}).result(5)
-            assert _poll(lambda: client.p2p_query_lookup_results(task_id).result(5))
+            _, addresses = client.p2p_lookup_and_lock(keys, {0: _LAYOUT}, True).result(
+                5
+            )
+            assert addresses is not None and addresses[0].is_valid()
             assert peer.l1.report_status()["read_locked_count"] == 1
+            assert peer.controller.report_status()["active_p2p_lookup_jobs"] == 0
         finally:
             client.close()
