@@ -317,7 +317,7 @@ def test_factory_creates_adapter():
 
 def test_failed_region_registration_releases_rpc_resources() -> None:
     """A failed transfer-channel handshake unwinds the RPC client, event fds
-    and notifier registrations acquired before it."""
+    acquired before it, and leaves nothing registered with the notifier."""
     client = MagicMock(spec=P2PClient)
     events = [MagicMock() for _ in range(3)]
     for fd, event in enumerate(events):
@@ -339,7 +339,7 @@ def test_failed_region_registration_releases_rpc_resources() -> None:
     client.close.assert_called_once()
     for event in events:
         event.close.assert_called_once()
-    assert {call.args[0] for call in notifier.unregister_fd.call_args_list} == {1, 2}
+    assert not notifier.register_fd.called
 
 
 def test_missing_periodic_notifier_unwinds_before_the_region_hook() -> None:
@@ -374,6 +374,7 @@ def test_close_after_notifier_shutdown_skips_the_stale_notifier() -> None:
     ):
         periodic.get.return_value = stale
         adapter = P2PL2Adapter(P2PL2AdapterConfig("grpc://peer:9555", "peer:7600"))
+        adapter.submit_lookup_and_lock_task([_key(0)], {0: _LAYOUT})
         assert stale.register_fd.called
         periodic.get.return_value = None
 
@@ -465,32 +466,125 @@ def test_base_contract_hook_order_and_one_lookup_result_per_lookup() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("write_enabled", [False, True])
-def test_event_fds_are_distinct_and_registered(write_enabled: bool):
-    with _adapter(write_enabled=write_enabled) as (
-        adapter,
-        _mq,
-        _tc_ctx,
-        _tc,
-        notifier,
-    ):
-        store_fd = adapter.get_store_event_fd()
+def test_close_with_tasks_in_flight_stops_their_pulses_for_good():
+    """A result that lands after close must not pulse the closed fd, whose
+    number may already belong to another file."""
+    with _adapter(write_enabled=True) as (adapter, req_client, _ctx, _tc, notifier):
+        reservation = _PendingFuture()
+        req_client.p2p_lookup_and_lock.return_value = _PendingFuture()
+        req_client.p2p_reserve_write.return_value = reservation
+        adapter.submit_lookup_and_lock_task([_key(0)], {0: _LAYOUT})
+        adapter.submit_store_task([_key(0)], _store_objects(1))
+        assert len(_pulsed_fds(notifier)) == 2
+
+        adapter.close()
+        assert _pulsed_fds(notifier) == set()
+
+        notifier.reset_mock()
+        reservation.resolve(exc=MPRequestError("INTERNAL", "boom"))
+        late = adapter.submit_lookup_and_lock_task([_key(1)], {0: _LAYOUT})
+        assert adapter.query_lookup_and_lock_result(late) is not None
+        assert notifier.method_calls == []
+
+
+def test_a_store_without_writes_is_not_pulsed():
+    """The no-op store signals its own completion."""
+    with _adapter() as (adapter, _mq, _ctx, _tc, notifier):
+        adapter.submit_store_task([_key(0)], _store_objects(1))
+        assert _pulsed_fds(notifier) == set()
+
+
+def _pulsed_fds(notifier: MagicMock) -> set[int]:
+    """The fds the notifier pulses after the calls it received so far."""
+    fds: set[int] = set()
+    for name, args, _ in notifier.method_calls:
+        if name == "register_fd":
+            fds.add(args[0])
+        elif name == "unregister_fd":
+            fds.discard(args[0])
+    return fds
+
+
+def test_an_idle_adapter_has_distinct_fds_and_pulses_none():
+    """A node with many idle peers must not be woken for each of them."""
+    with _adapter(write_enabled=True) as (adapter, _mq, _ctx, _tc, notifier):
         fds = {
-            store_fd,
+            adapter.get_store_event_fd(),
             adapter.get_lookup_and_lock_event_fd(),
             adapter.get_load_event_fd(),
         }
         assert len(fds) == 3
-        registered = {c.args[0] for c in notifier.register_fd.call_args_list}
-        assert adapter.get_lookup_and_lock_event_fd() in registered
-        assert adapter.get_load_event_fd() in registered
-        # The store fd is pulsed only when stores reach the peer and are
-        # therefore completed by polling.
-        assert (store_fd in registered) is write_enabled
+        assert _pulsed_fds(notifier) == set()
 
-        adapter.close()
-        unregistered = {c.args[0] for c in notifier.unregister_fd.call_args_list}
-        assert (store_fd in unregistered) is write_enabled
+
+def test_lookup_fd_is_pulsed_until_the_last_lookup_ends():
+    """Pulses notice an expired lookup and re-query one that was not ready."""
+    with _adapter() as (adapter, req_client, _ctx, _tc, notifier):
+        first, second = _PendingFuture(), _PendingFuture()
+        req_client.p2p_lookup_and_lock.side_effect = [first, second]
+        tasks = [
+            adapter.submit_lookup_and_lock_task([_key(i)], {0: _LAYOUT})
+            for i in range(2)
+        ]
+        lookup_fd = adapter.get_lookup_and_lock_event_fd()
+        assert _pulsed_fds(notifier) == {lookup_fd}
+
+        first.resolve(exc=RuntimeError("rejected"))
+        assert adapter.query_lookup_and_lock_result(tasks[0]) is not None
+        assert _pulsed_fds(notifier) == {lookup_fd}
+
+        second.resolve(exc=RuntimeError("rejected"))
+        assert adapter.query_lookup_and_lock_result(tasks[1]) is not None
+        assert _pulsed_fds(notifier) == set()
+
+
+@pytest.mark.parametrize("outcome", ["finished", "timed out", "never started"])
+def test_load_fd_is_pulsed_until_the_load_ends(outcome: str):
+    """Pulses are the only signal of a finished, expired or failed load."""
+    with _adapter(load_timeout_s=0.0 if outcome == "timed out" else 10.0) as (
+        adapter,
+        req_client,
+        _ctx,
+        tc_client,
+        notifier,
+    ):
+        if outcome != "never started":
+            _lock_on_peer(adapter, req_client, [_key(0)], [10])
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=outcome == "finished", succeeded_mask=[True]
+        )
+        task_id = adapter.submit_load_task([_key(0)], _store_objects(1))
+        assert _pulsed_fds(notifier) == {adapter.get_load_event_fd()}
+
+        bitmap = adapter.query_load_result(task_id)
+
+        assert bitmap is not None
+        assert bitmap.popcount() == (1 if outcome == "finished" else 0)
+        assert _pulsed_fds(notifier) == set()
+
+
+@pytest.mark.parametrize("answer", ["rejected", "never answered"])
+def test_store_fd_is_pulsed_until_the_store_ends(answer: str):
+    """Pulses notice a finished transfer and an expired store."""
+    timeout_s = 10.0 if answer == "rejected" else 0.0
+    with _adapter(write_enabled=True, store_timeout_s=timeout_s) as (
+        adapter,
+        req_client,
+        _ctx,
+        _tc,
+        notifier,
+    ):
+        reservation = _PendingFuture()
+        req_client.p2p_reserve_write.return_value = reservation
+        task_id = adapter.submit_store_task([_key(0)], _store_objects(1))
+        assert _pulsed_fds(notifier) == {adapter.get_store_event_fd()}
+
+        if answer == "rejected":
+            reservation.resolve(exc=MPRequestError("INTERNAL", "boom"))
+        result = _poll_store_result(adapter, task_id)
+
+        assert not result.is_successful()
+        assert _pulsed_fds(notifier) == set()
 
 
 def test_memory_tags_are_remote_dram():

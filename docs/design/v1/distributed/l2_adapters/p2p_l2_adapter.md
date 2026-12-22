@@ -27,7 +27,7 @@ the full system context.
 |---|---|
 | `P2PClient` → peer's P2P controller | lookup-and-lock, query, unlock, reserve-write and finish-write RPCs over gRPC |
 | `TransferChannelContext` / `TransferChannelClient` | translating local L1 addresses + reading and writing the peer's L1 |
-| `PeriodicEventNotifier` | pulsing the lookup / load event fds, and the store fd when writes are enabled (see below) |
+| `PeriodicEventNotifier` | pulsing the event fd of the lookups, loads or stores in flight (see below) |
 
 ## Class layout
 
@@ -40,15 +40,13 @@ PeerL2AdapterBase             lookup/unlock RPCs, event fds, no-op stores, close
 ```
 
 The base holds the RPC control plane so another way of reading a peer can
-reuse it. Subclasses implement three protected hooks and may override a
-fourth:
+reuse it. Subclasses implement three protected hooks:
 
 | Hook | When | On failure |
 |---|---|---|
 | `_register_peer_region()` | once, inside the base constructor | everything acquired before it is released |
 | `_unregister_peer_region()` | first step of `close()` | adapter stays open, `close()` can be retried |
 | `_process_lookup_result(keys, addresses)` | per completed lookup; returns the hit bitmap | |
-| `_stores_need_polling()` (optional, default `False`) | once, inside the base constructor; `True` adds the store fd to the pulsed fds | |
 
 Because the region hook runs inside the base constructor, a subclass sets the
 state its hook needs before `super().__init__()` and acquires nothing after it.
@@ -147,14 +145,18 @@ were busy): the requester has dropped it by then, so its read locks last
 until the TTL.
 
 The transfer-channel read exposes no completion fd: the RDMA read completes
-inside the transfer engine. So the adapter also registers its lookup and load
-event fds with the `PeriodicEventNotifier` singleton, which pulses them every
-few milliseconds. Each pulse drives the prefetch controller to re-poll
-`query_load_result` (and a lookup whose result was not ready yet). With writes
-disabled the store fd is not pulsed; the no-op store signals it directly on
-submit. With writes enabled the store fd is pulsed too, so the store controller
-keeps calling `pop_completed_store_tasks` to notice finished transfers and
-expired stores (see *Store* below).
+inside the transfer engine. So the `PeriodicEventNotifier` singleton pulses the
+lookup and load event fds every few milliseconds. Each pulse drives the prefetch
+controller to re-poll `query_load_result` (and a lookup whose result was not
+ready yet). With writes disabled the store fd is not pulsed; the no-op store
+signals it directly on submit. With writes enabled the store fd is pulsed too,
+so the store controller keeps calling `pop_completed_store_tasks` to notice
+finished transfers and expired stores (see *Store* below).
+
+An fd is registered with the notifier when its first task starts and
+unregistered when its last one ends. A node has one adapter per peer, so with
+31 idle peers and a 5 ms interval, permanently registered lookup and load fds
+would cost 62 fds × 200 pulses = 12,400 wakeup writes per second.
 
 ## Timeouts
 

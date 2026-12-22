@@ -16,7 +16,8 @@ a periodic pulse and the prefetch loop never blocks on a peer RPC. The
 transfer-channel read exposes no completion fd, so the load event fd (and a
 lookup whose result was not ready yet) is pulsed by the
 ``PeriodicEventNotifier`` singleton and re-polled through ``query_*``; so is
-the store fd when writes are enabled. A store does not wait for a pulse to act
+the store fd when writes are enabled. Each fd is pulsed only while it has tasks
+in flight, so an idle peer costs nothing. A store does not wait for a pulse to act
 on an RPC answer: the answer's callback moves the store on.
 
 Thread model: the lookup / load / unlock calls all come from the single
@@ -35,7 +36,7 @@ from abc import abstractmethod
 from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, cast
+from typing import Any, Callable, Iterable, Mapping, cast
 import functools
 import itertools
 import threading
@@ -62,7 +63,7 @@ from lmcache.v1.distributed.l2_adapters.factory import register_l2_adapter_facto
 from lmcache.v1.distributed.p2p import LOOKUP_RPC_TIMEOUT_S, P2PClient
 from lmcache.v1.distributed.transfer_channel import get_transfer_channel_context
 from lmcache.v1.memory_management import BorrowedMemoryObj, Lease, MemoryObj
-from lmcache.v1.platform import HAS_EVENTFD, create_event_notifier
+from lmcache.v1.platform import HAS_EVENTFD, EventNotifier, create_event_notifier
 from lmcache.v1.transport.errors import (
     REQUEST_FAILURES,
     MPRequestError,
@@ -386,6 +387,7 @@ class PeerL2AdapterBase(L2AdapterInterface):
         self._completed_store_tasks: dict[L2TaskId, L2StoreResult] = {}
 
         self._closed = False
+        self._pulse_lock = threading.Lock()
 
         with ExitStack() as resources:
             self._req_client: P2PClient = P2PClient(
@@ -407,16 +409,12 @@ class PeerL2AdapterBase(L2AdapterInterface):
             PeriodicEventNotifier.create(
                 interval_ms=_PERIODIC_NOTIFIER_INTERVAL_MS, use_eventfd=HAS_EVENTFD
             )
-            notifier = PeriodicEventNotifier.get()
-            if notifier is None:
+            if PeriodicEventNotifier.get() is None:
                 raise RuntimeError(
                     "PeriodicEventNotifier is unavailable after create()"
                 )
-            polled_events = [self._lookup_efd, self._load_efd]
-            if self._stores_need_polling():
-                polled_events.append(self._store_efd)
-            for event in polled_events:
-                notifier.register_fd(event.fileno())
+            # Tasks may still be in flight at close, and their fds pulsed.
+            for event in (self._store_efd, self._lookup_efd, self._load_efd):
                 resources.callback(_unregister_from_notifier, event.fileno())
             self._register_peer_region()
             self._resources = resources.pop_all()
@@ -486,6 +484,7 @@ class PeerL2AdapterBase(L2AdapterInterface):
             if self._closed:
                 task.failed = True
                 return task_id
+            self._pulse_while_in_flight(self._lookup_efd, self._lookup_tasks)
             if not self._health.check_health():
                 task.failed = True
                 self._lookup_efd.notify()
@@ -524,6 +523,7 @@ class PeerL2AdapterBase(L2AdapterInterface):
                 if not (task.failed or task.addresses is not None):
                     return None
             del self._lookup_tasks[task_id]
+            self._pulse_while_in_flight(self._lookup_efd, self._lookup_tasks)
 
         # The task left the table under the lock, so no completion can change
         # it any more.
@@ -556,7 +556,8 @@ class PeerL2AdapterBase(L2AdapterInterface):
         if self._closed:
             return
         self._unregister_peer_region()
-        with self._lookup_lock:
+        # The pulse lock too: a late answer must not register an fd closed below.
+        with self._lookup_lock, self._pulse_lock:
             self._closed = True
         self._resources.close()
 
@@ -571,16 +572,29 @@ class PeerL2AdapterBase(L2AdapterInterface):
             "in_flight_lookups": len(self._lookup_tasks),
         }
 
-    def _stores_need_polling(self) -> bool:
-        """Whether store completions are found by polling.
+    def _pulse_while_in_flight(
+        self, event: EventNotifier, tasks: Mapping[L2TaskId, object]
+    ) -> None:
+        """Pulse ``event`` periodically only while ``tasks`` is not empty.
 
-        Called once during construction. When it returns True the store event
-        fd is pulsed periodically, like the lookup and load fds, so the store
-        controller keeps calling ``pop_completed_store_tasks`` while stores
-        are in flight. The no-op store of this class signals the fd itself
-        and needs no pulse.
+        Call after adding a task to ``tasks`` or removing one. A node has an
+        adapter per peer, so pulsing idle ones would wake the controllers for
+        every peer of the cluster.
+
+        Args:
+            event: The event whose controller finds finished tasks by polling.
+            tasks: The tasks in flight that ``event`` stands for.
         """
-        return False
+        # The lock keeps a removal from overwriting a concurrent addition.
+        with self._pulse_lock:
+            notifier = PeriodicEventNotifier.get()
+            # After close the fd number may already belong to someone else.
+            if notifier is None or self._closed:
+                return
+            if tasks:
+                notifier.register_fd(event.fileno())
+            else:
+                notifier.unregister_fd(event.fileno())
 
     @abstractmethod
     def _register_peer_region(self) -> None:
@@ -1155,6 +1169,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
                 deadline=time.monotonic() + self._config.store_timeout_s,
                 reserve_future=reserve_future,
             )
+            self._pulse_while_in_flight(self._store_efd, self._store_tasks)
         # Registered outside the lock: an already answered request runs the
         # callback right here, and the callback takes the lock.
         reserve_future.add_done_callback(
@@ -1182,6 +1197,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
                 if result is not None:
                     del self._store_tasks[task_id]
                     completed[task_id] = result
+                    self._pulse_while_in_flight(self._store_efd, self._store_tasks)
         return completed
 
     # --------------------
@@ -1208,6 +1224,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
                 self._load_tasks[task_id] = _LoadTask(
                     keys=keys, read_task_id=-1, deadline=0.0, failed=True
                 )
+                self._pulse_while_in_flight(self._load_efd, self._load_tasks)
                 return task_id
             remote_addresses.append(addr)
 
@@ -1225,6 +1242,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
             deadline=time.monotonic() + self._config.load_timeout_s,
             objects=list(objects),
         )
+        self._pulse_while_in_flight(self._load_efd, self._load_tasks)
         return task_id
 
     def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
@@ -1232,10 +1250,10 @@ class P2PL2Adapter(PeerL2AdapterBase):
         if task is None:
             return None
         if task.failed:
-            del self._load_tasks[task_id]
+            self._forget_load(task_id)
             return Bitmap(len(task.keys))
         if time.monotonic() > task.deadline:
-            del self._load_tasks[task_id]
+            self._forget_load(task_id)
             logger.warning("P2P load task %d timed out; treating as a failure", task_id)
             return Bitmap(len(task.keys))
 
@@ -1253,7 +1271,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
         with self._loaded_lock:
             self._loaded_objects += loaded_objects
             self._loaded_bytes += loaded_bytes
-        del self._load_tasks[task_id]
+        self._forget_load(task_id)
         return bitmap
 
     # --------------------
@@ -1283,9 +1301,10 @@ class P2PL2Adapter(PeerL2AdapterBase):
             "in_flight_stores": in_flight_stores,
         }
 
-    def _stores_need_polling(self) -> bool:
-        """Poll for store completions only when stores reach the peer."""
-        return self._config.write_enabled
+    def _forget_load(self, task_id: L2TaskId) -> None:
+        """Drop an ended load, and the pulses if it was the last one."""
+        del self._load_tasks[task_id]
+        self._pulse_while_in_flight(self._load_efd, self._load_tasks)
 
     def _on_reservation_answered(
         self,
@@ -1320,6 +1339,7 @@ class P2PL2Adapter(PeerL2AdapterBase):
                 return
             del self._store_tasks[task_id]
             self._completed_store_tasks[task_id] = result
+            self._pulse_while_in_flight(self._store_efd, self._store_tasks)
         self._store_efd.notify()
 
     def _discard_late_reservation(
