@@ -8,8 +8,9 @@ The figure above shows the PD architecture. The workflow goes as:
 - The router sends one request to prefill instance with `max_token=1` and then wait for an event.
 - The prefill instance finishes storing all the KV caches.
 - The `request_telemetry` class reports the finished store event back to the router
-- The router then send the request to decode instance.
+- After receiving a store-completion notification from every distinct prefill KV rank, the router sends the request to the decode instance.
 
+All prefill ranks use the same LMCache server in this example. If a rank does not report completion, the proxy keeps waiting for the remaining notification.
 
 **NOTE:** the current code only support 1p1d for now.
 **NOTE:** the current code is not optimized for perf.

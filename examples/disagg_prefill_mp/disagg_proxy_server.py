@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 import argparse
 import asyncio
@@ -21,9 +21,16 @@ from lmcache.v1.common.logging import init_logger
 
 logger = init_logger(__name__)
 
-# Global dictionary to store asyncio.Events indexed by request ID.
-# This is shared between the main proxy app and the telemetry app.
-pending_requests: dict[str, asyncio.Event] = {}
+
+@dataclass
+class _PendingStore:
+    event: asyncio.Event
+    world_size: int | None = None
+    ranks: set[int] = field(default_factory=set)
+
+
+# Shared between the main proxy and telemetry threads.
+pending_requests: dict[str, _PendingStore] = {}
 pending_requests_lock = threading.Lock()
 
 # Reference to the main event loop (set at startup)
@@ -216,7 +223,7 @@ def create_pending_request(request_id: str) -> asyncio.Event:
     """Create an asyncio.Event for a request and store it."""
     event = asyncio.Event()
     with pending_requests_lock:
-        pending_requests[request_id] = event
+        pending_requests[request_id] = _PendingStore(event)
     return event
 
 
@@ -226,21 +233,36 @@ def remove_pending_request(request_id: str):
         pending_requests.pop(request_id, None)
 
 
+def _request_key(chatcmpl_request_id: str) -> str:
+    # vLLM wraps the request ID as "chatcmpl-{uuid}-{suffix}".
+    return "-".join(chatcmpl_request_id.split("-")[1:])[:16]
+
+
+def _record_store_rank(chatcmpl_request_id: str, world_size: int, rank: int) -> bool:
+    """Record a rank and report when the last distinct rank has arrived."""
+    with pending_requests_lock:
+        pending = pending_requests.get(_request_key(chatcmpl_request_id))
+        if pending is None:
+            return False
+        if pending.world_size is None:
+            pending.world_size = world_size
+        if pending.world_size != world_size or rank in pending.ranks:
+            return False
+        pending.ranks.add(rank)
+        return len(pending.ranks) == pending.world_size
+
+
 def notify_request(chatcmpl_request_id: str) -> bool:
     """
     Notify a pending request that the KV store is complete.
     Returns True if the request was found and notified.
     """
     with pending_requests_lock:
-        # vLLM wraps the request ID as "chatcmpl-{uuid}-{suffix}",
-        # so strip the first and last segments to recover the original UUID.
-        request_id = "-".join(chatcmpl_request_id.split("-")[1:])
-        request_id = request_id[:16]
-        event = pending_requests.get(request_id, None)
-        if event:
+        pending = pending_requests.get(_request_key(chatcmpl_request_id))
+        if pending is not None:
             # Schedule the event.set() on the main event loop
             if main_event_loop is not None:
-                main_event_loop.call_soon_threadsafe(event.set)
+                main_event_loop.call_soon_threadsafe(pending.event.set)
             return True
     return False
 
@@ -398,14 +420,22 @@ async def handle_telemetry(request: Request):
         "kv_rank": K,
     }
 
-    For each request ID in request_ids_set, signal the corresponding
-    event if it exists.
+    For each pending request, signal its event after all reported KV ranks
+    have sent a store-finished notification.
     """
     try:
         payload = await request.json()
 
         event_type = payload.get("event")
         request_ids = payload.get("request_ids_set", [])
+        world_size = payload.get("world_size")
+        rank = payload.get("kv_rank")
+        valid_store_event = (
+            event_type == "request_store_finished"
+            and type(world_size) is int
+            and type(rank) is int
+            and 0 <= rank < world_size
+        )
 
         for request_id in request_ids:
             logger.info(
@@ -414,7 +444,11 @@ async def handle_telemetry(request: Request):
 
         notified_count = 0
         for request_id in request_ids:
-            if notify_request(request_id):
+            if (
+                valid_store_event
+                and _record_store_rank(request_id, world_size, rank)
+                and notify_request(request_id)
+            ):
                 notified_count += 1
                 logger.info("Notified request: %s", request_id)
 
