@@ -15,6 +15,7 @@ See ``docs/design/v1/mp_coordinator/observability.md``.
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 import asyncio
+import threading
 import time
 
 # First Party
@@ -25,6 +26,9 @@ from lmcache.v1.mp_coordinator.metric_sources import (
 )
 
 logger = init_logger(__name__)
+
+_MONITOR_INTERVAL_SECONDS = 0.5
+_MONITOR_JITTER_SECONDS = 0.01
 
 
 @dataclass
@@ -160,18 +164,49 @@ class EventLoopMonitor(MetricSource):
     """
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._blocked_seconds = 0.0
+        self._sleep_started: float | None = None
         register_metric_source(self)
 
     def stats(self) -> EventLoopStats:
-        """Return how long the event loop was blocked so far."""
-        return EventLoopStats(blocked_seconds=self._blocked_seconds)
+        """Return how long the event loop was blocked so far.
+
+        Thread-safe: evaluates any overdue in-flight sleep under the same lock
+        used by :meth:`run` so callers never observe a regressed counter or a
+        stale sleep timestamp.
+        """
+        with self._lock:
+            blocked = self._blocked_seconds
+            if self._sleep_started is not None:
+                late = (
+                    time.monotonic() - self._sleep_started - _MONITOR_INTERVAL_SECONDS
+                )
+                if late > _MONITOR_JITTER_SECONDS:
+                    blocked += late
+        return EventLoopStats(blocked_seconds=blocked)
 
     async def run(self) -> None:
         """Measure until cancelled. Run as a task on the monitored loop."""
-        while True:
-            started = time.monotonic()
-            await asyncio.sleep(0.5)
-            late = time.monotonic() - started - 0.5
-            if late > 0.01:
-                self._blocked_seconds += late
+        try:
+            while True:
+                with self._lock:
+                    self._sleep_started = time.monotonic()
+                await asyncio.sleep(_MONITOR_INTERVAL_SECONDS)
+                with self._lock:
+                    self._commit_sleep_locked()
+        finally:
+            with self._lock:
+                self._commit_sleep_locked()
+
+    def _commit_sleep_locked(self) -> None:
+        """Fold any overdue in-flight sleep into ``_blocked_seconds``.
+
+        Caller must hold ``self._lock``.
+        """
+        if self._sleep_started is None:
+            return
+        late = time.monotonic() - self._sleep_started - _MONITOR_INTERVAL_SECONDS
+        self._sleep_started = None
+        if late > _MONITOR_JITTER_SECONDS:
+            self._blocked_seconds += late

@@ -87,6 +87,43 @@ from lmcache.v1.server_common.router_discovery import discover_api_routers
 logger = init_logger(__name__)
 
 
+class _StallGraceTracker:
+    """Defers instance eviction after coordinator event-loop stalls."""
+
+    def __init__(self, instance_timeout: float, health_check_interval: float) -> None:
+        self._instance_timeout = instance_timeout
+        self._health_check_interval = health_check_interval
+        self._last_check: float | None = None
+        self._last_blocked_seconds = 0.0
+        self._grace_until = 0.0
+
+    def mark_started(self, now: float, blocked_seconds: float) -> None:
+        """Record the baseline when the health loop starts."""
+        self._last_check = now
+        self._last_blocked_seconds = blocked_seconds
+
+    def should_defer_eviction(self, now: float, blocked_seconds: float) -> bool:
+        """Update stall state and return whether eviction is deferred."""
+        blocked_delta = max(0.0, blocked_seconds - self._last_blocked_seconds)
+        overshoot = (
+            0.0
+            if self._last_check is None
+            else max(0.0, (now - self._last_check) - self._health_check_interval)
+        )
+        self._last_blocked_seconds = blocked_seconds
+        self._last_check = now
+        stall = max(blocked_delta, overshoot)
+        if stall >= self._instance_timeout / 2:
+            self._grace_until = max(self._grace_until, now + self._instance_timeout)
+            logger.warning(
+                "Coordinator health loop detected a %.2fs stall; "
+                "deferring instance eviction for %.2fs",
+                stall,
+                self._instance_timeout,
+            )
+        return now < self._grace_until
+
+
 def create_app(
     config: MPCoordinatorConfig,
     http_authentication: CoordinatorAuthenticationConfig | None = None,
@@ -169,6 +206,9 @@ def create_app(
     controller_status = ControllerStatus(type(c).__name__ for c in controllers.all())
     restored_instances = set(event_gate.stats().streams)
     restored_deadline = time.monotonic() + config.instance_timeout
+    stall_tracker = _StallGraceTracker(
+        config.instance_timeout, config.health_check_interval
+    )
     if config.metrics_enabled:
         # Every component with metrics registered itself as it was built.
         register_coordinator_metrics()
@@ -218,9 +258,20 @@ def create_app(
         only via ``DELETE`` events. Its capacity declaration goes too,
         as on ``DELETE /instances``; a server that was only slow
         redeclares when it re-registers.
+
+        If the coordinator itself stalled long enough to miss heartbeats,
+        defer eviction for one ``instance_timeout`` so healthy servers can
+        check back in after wake-up. Repeated stalls intentionally keep
+        extending the grace window while heartbeats cannot be observed
+        reliably.
         """
+        now = time.monotonic()
+        if stall_tracker.should_defer_eviction(
+            now, event_loop_monitor.stats().blocked_seconds
+        ):
+            return
         departed = _evict_stale(registry, config.instance_timeout)
-        if restored_instances and time.monotonic() >= restored_deadline:
+        if restored_instances and now >= restored_deadline:
             departed += _unreturned_instances(registry, restored_instances)
             restored_instances.clear()
         for instance_id in departed:
@@ -241,6 +292,7 @@ def create_app(
         A controller that raises on the way in is logged and skipped;
         the rest still run.
         """
+        nonlocal restored_deadline
         async with AsyncExitStack() as stack:
             # Bound to the running event loop, so it cannot be built with
             # the rest of the app. Outbound controller calls reach MP servers
@@ -285,6 +337,11 @@ def create_app(
                     )
                 )
             if config.health_check_interval > 0:
+                now = time.monotonic()
+                restored_deadline = now + config.instance_timeout
+                stall_tracker.mark_started(
+                    now, event_loop_monitor.stats().blocked_seconds
+                )
                 timers.append(
                     background_loops.start(
                         "health", config.health_check_interval, _evict_stale_instances

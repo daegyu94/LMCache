@@ -108,3 +108,54 @@ async def test_the_monitor_counts_nothing_on_an_idle_loop():
     task.cancel()
 
     assert monitor.stats().blocked_seconds == 0.0
+
+
+@pytest.mark.asyncio
+async def test_the_monitor_reports_an_in_flight_stall_without_double_counting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An overdue sleep is counted immediately in ``stats()``, committed
+    once on wake-up without double-counting, and stops after cancel."""
+    now = 100.0
+    wake = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def fake_sleep(_delay: float) -> None:
+        entered.set()
+        await wake.wait()
+        wake.clear()
+
+    monkeypatch.setattr(
+        "lmcache.v1.mp_coordinator.background_loops.time.monotonic",
+        lambda: now,
+    )
+    monkeypatch.setattr(
+        "lmcache.v1.mp_coordinator.background_loops.asyncio.sleep",
+        fake_sleep,
+    )
+
+    monitor = EventLoopMonitor()
+    task = asyncio.create_task(monitor.run())
+    await entered.wait()
+
+    # Overdue by 0.7 s while run() has not resumed yet.
+    now += 1.2
+    assert monitor.stats().blocked_seconds == pytest.approx(0.7)
+
+    # Resuming commits 0.7 s and starts a fresh sleep window at now.
+    entered.clear()
+    wake.set()
+    await entered.wait()
+    assert monitor.stats().blocked_seconds == pytest.approx(0.7)
+
+    # Cancelling commits any overdue sleep so the counter never decreases,
+    # and stops accumulating once the task exits.
+    now += 0.8
+    assert monitor.stats().blocked_seconds == pytest.approx(1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert monitor.stats().blocked_seconds == pytest.approx(1.0)
+
+    now += 10.0
+    assert monitor.stats().blocked_seconds == pytest.approx(1.0)
