@@ -7,9 +7,14 @@ the public interface.
 """
 
 # Standard
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 import ctypes
 import os
+import select
 import tempfile
+import threading
 import tracemalloc
 
 # Third Party
@@ -21,6 +26,7 @@ import torch
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.serde import (
     SerdeConfig,
+    SerdeProcessor,
     create_serde_processor,
     get_registered_serde_types,
 )
@@ -385,3 +391,169 @@ def test_transforms_do_not_allocate_payload_sized_buffers() -> None:
         tracemalloc.stop()
     assert peak < size // 4
     assert dst.buf == src.buf
+
+
+# =============================================================================
+# Several workers share one load
+# =============================================================================
+
+
+def _processor(tmp_path: Path, max_workers: int) -> SerdeProcessor:
+    path = tmp_path / "master"
+    path.write_bytes(_MASTER)
+    return create_serde_processor(
+        SerdeConfig(
+            type="aesgcm",
+            kwargs={"master_key_path": str(path), "max_workers": max_workers},
+        )
+    )
+
+
+def _replace_decrypt(
+    monkeypatch: pytest.MonkeyPatch, decrypt: Callable[[object], None]
+) -> None:
+    monkeypatch.setattr(
+        AesGcmDeserializer, "deserialize", lambda _self, src, _dst, _key: decrypt(src)
+    )
+
+
+def _completed(fd: int, timeout: float = 5.0) -> bool:
+    return bool(select.select([fd], [], [], timeout)[0])
+
+
+@pytest.mark.parametrize("max_workers", [1, 3])
+@pytest.mark.parametrize("batch", [0, 1, 7])
+def test_batch_roundtrip(tmp_path: Path, max_workers: int, batch: int) -> None:
+    """Each object is stored and loaded with its own key and size."""
+    keys = [_key(cache_salt=f"tenant-{i}") for i in range(batch)]
+    plaintexts = [os.urandom(65536 + i) for i in range(batch)]
+    srcs = [_ByteBuf(plaintext) for plaintext in plaintexts]
+    frames = [_ByteBuf(bytes(len(p) + _FRAME_OVERHEAD)) for p in plaintexts]
+    dsts = [_ByteBuf(bytes(len(plaintext))) for plaintext in plaintexts]
+    processor = _processor(tmp_path, max_workers)
+    try:
+        store_id = processor.submit_serialize(srcs, frames, keys)  # type: ignore[arg-type]
+        assert _completed(processor.get_serialize_event_fd())
+        assert processor.query_serialize_result(store_id) is True
+        load_id = processor.submit_deserialize(frames, dsts, keys)  # type: ignore[arg-type]
+        assert _completed(processor.get_deserialize_event_fd())
+        assert processor.query_deserialize_result(load_id) is True
+        assert [dst.buf for dst in dsts] == plaintexts
+    finally:
+        processor.close()
+
+
+def test_one_load_runs_on_several_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The objects of one load are decrypted at the same time."""
+    both_running = threading.Barrier(2, timeout=5.0)
+
+    def _decrypt(_src: object) -> None:
+        both_running.wait()
+
+    _replace_decrypt(monkeypatch, _decrypt)
+    processor = _processor(tmp_path, max_workers=2)
+    try:
+        task_id = processor.submit_deserialize([0, 1], [0, 1], [_key()] * 2)  # type: ignore[list-item]
+        assert _completed(processor.get_deserialize_event_fd(), 10.0)
+        assert processor.query_deserialize_result(task_id) is True
+    finally:
+        processor.close()
+
+
+def test_failed_load_stays_pending_while_a_worker_uses_its_buffers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The caller frees the buffers once a load completes, so a failure on one
+    worker must not complete the load while another still runs."""
+    other_running = threading.Event()
+    failed = threading.Event()
+    release = threading.Event()
+
+    def _decrypt(src: object) -> None:
+        if src == 0:
+            other_running.wait(5.0)
+            failed.set()
+            raise InvalidTag
+        other_running.set()
+        release.wait(5.0)
+
+    _replace_decrypt(monkeypatch, _decrypt)
+    processor = _processor(tmp_path, max_workers=2)
+    try:
+        fd = processor.get_deserialize_event_fd()
+        task_id = processor.submit_deserialize([0, 1], [0, 1], [_key()] * 2)  # type: ignore[list-item]
+        assert failed.wait(5.0)
+        assert not _completed(fd, 0.2)
+        assert processor.query_deserialize_result(task_id) is None
+        release.set()
+        assert _completed(fd)
+        assert processor.query_deserialize_result(task_id) is False
+    finally:
+        release.set()
+        processor.close()
+
+
+def test_late_worker_does_not_complete_a_load_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A result is returned once, also when a worker starts after completion."""
+    jobs: list[Callable[[], None]] = []
+    # Queue the jobs here, to run the second one after the result was read.
+    monkeypatch.setattr(
+        ThreadPoolExecutor,
+        "submit",
+        lambda _pool, fn, *args: jobs.append(lambda: fn(*args)),
+    )
+    _replace_decrypt(monkeypatch, lambda _src: None)
+    processor = _processor(tmp_path, max_workers=2)
+    try:
+        task_id = processor.submit_deserialize([0, 1], [0, 1], [_key()] * 2)  # type: ignore[list-item]
+        first, late = jobs
+        first()
+        assert processor.query_deserialize_result(task_id) is True
+        late()
+        assert processor.query_deserialize_result(task_id) is None
+    finally:
+        processor.close()
+
+
+def test_load_completes_when_an_extra_worker_cannot_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The caller frees the buffers if submit raises, so once a worker has the
+    load, a thread that fails to start must not make submit raise."""
+    start = threading.Thread.start
+    started: list[threading.Thread] = []
+
+    def _start_only_one(thread: threading.Thread) -> None:
+        if started:
+            raise RuntimeError("can't start new thread")
+        started.append(thread)
+        start(thread)
+
+    release = threading.Event()
+    seen: list[object] = []
+
+    def _decrypt(src: object) -> None:
+        release.wait(5.0)
+        seen.append(src)
+
+    _replace_decrypt(monkeypatch, _decrypt)
+    processor = _processor(tmp_path, max_workers=3)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(threading.Thread, "start", _start_only_one)
+            task_id = processor.submit_deserialize(
+                [0, 1, 2],  # type: ignore[list-item]
+                [0, 1, 2],  # type: ignore[list-item]
+                [_key()] * 3,
+            )
+        release.set()
+        assert _completed(processor.get_deserialize_event_fd())
+        assert processor.query_deserialize_result(task_id) is True
+        assert sorted(seen) == [0, 1, 2]  # type: ignore[type-var]
+    finally:
+        release.set()
+        processor.close()

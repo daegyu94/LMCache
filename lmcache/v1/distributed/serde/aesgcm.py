@@ -11,6 +11,8 @@ model, and residual-metadata notes.
 """
 
 # Standard
+from collections.abc import Iterator
+from dataclasses import dataclass
 import os
 import struct
 
@@ -23,7 +25,12 @@ import torch
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, ObjectKeyIdentity
 from lmcache.v1.distributed.serde.async_processor import AsyncSerdeProcessor
-from lmcache.v1.distributed.serde.base import Deserializer, SerdeProcessor, Serializer
+from lmcache.v1.distributed.serde.base import (
+    Deserializer,
+    SerdeProcessor,
+    SerdeTaskId,
+    Serializer,
+)
 from lmcache.v1.distributed.serde.factory import register_serde_factory
 from lmcache.v1.distributed.serde.key_provider import HkdfKeyProvider, KeyProvider
 from lmcache.v1.memory_management import MemoryObj
@@ -187,6 +194,91 @@ class AesGcmDeserializer(Deserializer):
             raise
 
 
+@dataclass
+class _Load:
+    """A load that several workers share. The processor's lock guards it."""
+
+    task_id: SerdeTaskId
+    # (src, dst, key) of the objects no worker has taken yet
+    remaining: Iterator[tuple[MemoryObj, MemoryObj, ObjectKey]]
+    # Workers inside the load, each of which may be using its buffers
+    active_workers: int = 0
+    # False once any object failed
+    success: bool = True
+    # True once the result is stored; a worker that starts later must return
+    done: bool = False
+
+
+class _AesGcmSerdeProcessor(AsyncSerdeProcessor):
+    """Lets the workers share the objects of one load.
+
+    Stores, and every task when ``max_workers`` is 1, run as in the base class.
+    """
+
+    def __init__(
+        self, serializer: Serializer, deserializer: Deserializer, max_workers: int
+    ) -> None:
+        super().__init__(serializer, deserializer, max_workers=max_workers)
+        self._max_workers = max_workers
+
+    def submit_deserialize(
+        self,
+        src_objs: list[MemoryObj],
+        dst_objs: list[MemoryObj],
+        keys: list[ObjectKey],
+    ) -> SerdeTaskId:
+        """Share the objects of one load among up to ``max_workers`` workers."""
+        num_workers = min(len(src_objs), self._max_workers)
+        if num_workers <= 1:
+            return super().submit_deserialize(src_objs, dst_objs, keys)
+        load = _Load(self._alloc_task_id(), zip(src_objs, dst_objs, keys, strict=True))
+        self._pool.submit(self._run_load, load)
+        try:
+            for _ in range(num_workers - 1):
+                self._pool.submit(self._run_load, load)
+        except RuntimeError:
+            # The workers already submitted finish the load. Raising here would
+            # make the caller free buffers they are using.
+            logger.exception("Serde load %d runs on fewer workers", load.task_id)
+        return load.task_id
+
+    def _run_load(self, load: _Load) -> None:
+        """Decrypt objects of ``load`` until none is left.
+
+        The last worker to leave stores the result and signals the notifier. Not
+        earlier, even after a failure: the caller frees all buffers on completion.
+        """
+        with self._lock:
+            if load.done:
+                return
+            load.active_workers += 1
+        success = True
+        try:
+            while True:
+                with self._lock:
+                    item = next(load.remaining, None)
+                if item is None:
+                    break
+                self._deserializer.deserialize(*item)
+        except Exception:
+            logger.exception("Serde load %d failed", load.task_id)
+            success = False
+
+        with self._lock:
+            if not success:
+                load.success = False
+                load.remaining = iter(())
+            load.active_workers -= 1
+            if load.active_workers > 0:
+                return
+            load.done = True
+            self._completed_deserialize[load.task_id] = load.success
+        try:
+            self._deserialize_efd.notify()
+        except OSError:
+            logger.exception("Failed to signal notifier for load %d", load.task_id)
+
+
 def _create_aesgcm_serde(kwargs: dict[str, object]) -> SerdeProcessor:
     """Build the aesgcm serde from ``SerdeConfig.kwargs``.
 
@@ -195,7 +287,8 @@ def _create_aesgcm_serde(kwargs: dict[str, object]) -> SerdeProcessor:
             per-tenant provisioned keys and is not yet implemented.
         aes_bits: ``128`` (default) or ``256``.
         master_key_path: Path to the master-key file (required for ``hkdf``).
-        max_workers: Serde thread-pool size (default ``1``).
+        max_workers: Serde thread-pool size (default ``1``); more than one
+            also speeds up a single load.
 
     Raises:
         ValueError: On an unsupported ``key_provider`` / ``aes_bits``, or an
@@ -232,7 +325,7 @@ def _create_aesgcm_serde(kwargs: dict[str, object]) -> SerdeProcessor:
         )
 
     max_workers = int(kwargs.get("max_workers", 1))  # type: ignore[call-overload]
-    return AsyncSerdeProcessor(
+    return _AesGcmSerdeProcessor(
         AesGcmSerializer(provider),
         AesGcmDeserializer(provider),
         max_workers=max_workers,
