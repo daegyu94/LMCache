@@ -32,12 +32,15 @@ from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
 # =============================================================================
 
 
-def make_object_key(chunk_id: int) -> ObjectKey:
-    """Create a test ObjectKey with the given chunk ID."""
+def make_object_key(chunk_id: int, store_to: object = None) -> ObjectKey:
+    """Create a test ObjectKey, optionally of a request that names a peer."""
     return ObjectKey(
         chunk_hash=ObjectKey.IntHash2Bytes(chunk_id),
         model_name="test_model",
         kv_rank=0,
+        extra_attributes=(
+            {"lmcache.p2p.store_to": store_to} if store_to is not None else None
+        ),
     )
 
 
@@ -154,7 +157,10 @@ class _StubL1:
 
 
 def make_peer_descriptor(
-    index: int, write_enabled: bool = True, threshold: float = 0.7
+    index: int,
+    write_enabled: bool = True,
+    threshold: float = 0.7,
+    instance_id: str | None = None,
 ) -> L2AdapterDescriptor:
     """Create the descriptor of a P2P adapter for one peer."""
     config = P2PL2AdapterConfig(
@@ -162,6 +168,7 @@ def make_peer_descriptor(
         peer_transfer_channel_server_url=f"peer{index}:7600",
         write_enabled=write_enabled,
         write_l1_usage_threshold=threshold,
+        peer_instance_id=f"node{index}" if instance_id is None else instance_id,
     )
     return L2AdapterDescriptor(index=index, config=config)
 
@@ -237,6 +244,59 @@ class TestP2PStorePolicyTargets:
 
         assert targets == {}
 
+    def test_named_peer_gets_the_keys_below_the_threshold(self):
+        """A request that names a peer has its keys stored there at once; a
+        batch can mix requests that name different peers or none."""
+        policy = make_p2p_policy(used_bytes=0)
+        to_1, to_2, local = (
+            make_object_key(0, "node1"),
+            make_object_key(1, "node2"),
+            make_object_key(2),
+        )
+        adapters = [
+            make_descriptor(0),
+            make_peer_descriptor(1),
+            make_peer_descriptor(2),
+        ]
+
+        targets = policy.select_store_targets([to_1, to_2, local], adapters)
+
+        assert targets == {0: [to_1, to_2, local], 1: [to_1], 2: [to_2]}
+
+    def test_named_peer_replaces_the_turn_above_the_threshold(self):
+        """Above the threshold only the keys without a named peer rotate."""
+        policy = make_p2p_policy(used_bytes=900)
+        named, other = make_object_key(0, "node1"), make_object_key(1)
+
+        targets = policy.select_store_targets(
+            [named, other], [make_peer_descriptor(0), make_peer_descriptor(1)]
+        )
+
+        assert targets == {0: [other], 1: [named]}
+
+    def test_named_peer_whose_turn_it_is_gets_both_kinds_of_keys(self):
+        policy = make_p2p_policy(used_bytes=900)
+        named, other = make_object_key(0, "node0"), make_object_key(1)
+
+        targets = policy.select_store_targets([named, other], [make_peer_descriptor(0)])
+
+        assert targets == {0: [named, other]}
+
+    @pytest.mark.parametrize("store_to", ["gone", "node1", 7, ["node0"]])
+    def test_keys_that_name_no_usable_peer_stay_local(self, store_to: object):
+        """An unknown peer, one that writes are disabled for, or a malformed
+        name. On the named node itself its own name matches no peer, so a KV
+        that was just copied there is not moved on when the node runs full."""
+        policy = make_p2p_policy(used_bytes=900)
+        adapters = [
+            make_peer_descriptor(0),
+            make_peer_descriptor(1, write_enabled=False),
+        ]
+
+        targets = policy.select_store_targets([make_object_key(0, store_to)], adapters)
+
+        assert targets == {}
+
 
 class TestP2PStorePolicyDeletions:
     """Test which L1 copies P2PStorePolicy drops after a store."""
@@ -262,3 +322,20 @@ class TestP2PStorePolicyDeletions:
         result = policy.select_l1_deletions(keys, adapter)
 
         assert result == (keys if deleted else [])
+
+    def test_keys_stored_into_their_named_peer_stay_local(self):
+        """The named peer gets a copy; keys it took under pressure move."""
+        policy = make_p2p_policy(used_bytes=900)
+        named, moved = make_object_key(0, "node0"), make_object_key(1)
+
+        result = policy.select_l1_deletions([named, moved], make_peer_descriptor(0))
+
+        assert result == [moved]
+
+    def test_empty_name_does_not_match_a_peer_without_an_id(self):
+        """An empty name is no name: the key was moved, so it is dropped."""
+        policy = make_p2p_policy(used_bytes=900)
+        key, peer = make_object_key(0, ""), make_peer_descriptor(0, instance_id="")
+
+        assert policy.select_store_targets([key], [peer]) == {0: [key]}
+        assert policy.select_l1_deletions([key], peer) == [key]

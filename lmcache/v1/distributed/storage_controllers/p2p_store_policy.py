@@ -6,6 +6,10 @@ Objects stay in the local DRAM L1 while it has room. Once its usage reaches a
 threshold, a newly written object is stored into one peer's L1 instead and its
 local copy is dropped. L2 adapters that are not P2P adapters are treated as by
 the default policy.
+
+A request can also name the peer that will read its KV next, such as the decode
+node of a disaggregated prefill. Its objects are copied there as soon as they
+are written, whatever the usage.
 """
 
 # First Party
@@ -26,6 +30,9 @@ from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
 # The L1 whose objects a P2P adapter can transfer: the local DRAM L1.
 _LOCAL_DRAM = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
 
+# Request config naming the instance id of the peer to copy the KV to.
+_STORE_TO_KEY = "lmcache.p2p.store_to"
+
 
 def _peer_write_config(adapter: L2AdapterDescriptor) -> P2PL2AdapterConfig | None:
     """Return the adapter's config when it stores objects into a peer."""
@@ -40,8 +47,9 @@ class P2PStorePolicy(StorePolicy):
     Keep objects local below a DRAM usage threshold, store them into a peer
     above it.
 
-    A store task goes to at most one peer: the write-enabled P2P adapters take
-    turns. A P2P adapter with writes disabled never gets a task.
+    An object goes to at most one peer: the one its request names, else the
+    write-enabled P2P adapters take turns. A P2P adapter with writes disabled
+    never gets a task.
 
     Args:
         l1_managers: Every L1 manager of the storage manager, in
@@ -62,17 +70,19 @@ class P2PStorePolicy(StorePolicy):
         adapters: list[L2AdapterDescriptor],
     ) -> dict[int, list[ObjectKey]]:
         """
-        Send the keys to every non-P2P adapter and, above the usage
-        threshold, to one write-enabled peer.
+        Send the keys to every non-P2P adapter, and to the write-enabled
+        peer their request names or, above the usage threshold, to one of them.
 
         Args:
             keys: Keys that were just written to L1.
             adapters: Descriptors of available L2 adapters.
 
         Returns:
-            Mapping from adapter index to the keys to store there. A peer is
-            included only when the local DRAM L1's used fraction is at or
-            above that peer adapter's ``write_l1_usage_threshold``.
+            Mapping from adapter index to the keys to store there. Keys whose
+            request names no peer go to one only when the local DRAM L1's
+            used fraction is at or above that adapter's
+            ``write_l1_usage_threshold``. Keys that name an unknown or
+            write-disabled peer go to none.
         """
         targets = {
             ad.index: list(keys)
@@ -87,11 +97,22 @@ class P2PStorePolicy(StorePolicy):
         if not peers or self._local_dram_l1 is None:
             return targets
 
+        unnamed = []
+        for key in keys:
+            name = key.extra_attributes.get(_STORE_TO_KEY)
+            if not name:
+                unnamed.append(key)
+                continue
+            for index, config in peers:
+                if config.peer_instance_id == name:
+                    targets.setdefault(index, []).append(key)
+                    break
+
         peer_index, peer_config = peers[self._next_peer % len(peers)]
         used_bytes, total_bytes = self._local_dram_l1.get_memory_usage()
-        if used_bytes >= peer_config.write_l1_usage_threshold * total_bytes:
+        if unnamed and used_bytes >= peer_config.write_l1_usage_threshold * total_bytes:
             self._next_peer += 1
-            targets[peer_index] = list(keys)
+            targets.setdefault(peer_index, []).extend(unnamed)
         return targets
 
     def select_l1_deletions(
@@ -100,18 +121,19 @@ class P2PStorePolicy(StorePolicy):
         adapter: L2AdapterDescriptor,
     ) -> list[ObjectKey]:
         """
-        Drop the local copies of keys that now live on a peer.
+        Drop the local copies of keys moved to a peer to make room.
 
         Args:
             keys: Keys that were successfully stored to L2.
             adapter: Descriptor of the L2 adapter that stored them.
 
         Returns:
-            All keys when ``adapter`` stores into a peer, otherwise none.
+            When ``adapter`` stores into a peer, the keys whose request names
+            no peer; otherwise none.
         """
         if _peer_write_config(adapter) is None:
             return []
-        return list(keys)
+        return [key for key in keys if not key.extra_attributes.get(_STORE_TO_KEY)]
 
 
 register_store_policy("p2p", P2PStorePolicy)

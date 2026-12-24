@@ -45,7 +45,7 @@ that controller's loop thread, so a policy may keep plain (unlocked) state.
 |---|---|---|---|
 | `default` | `DefaultStorePolicy` | every key to every adapter | none |
 | `skip_l1` | `BufferOnlyStorePolicy` | every key to every adapter | every key, after any successful store |
-| `p2p` | `P2PStorePolicy` | see below | keys stored into a peer |
+| `p2p` | `P2PStorePolicy` | see below | keys moved to a peer |
 
 Select one with `--l2-store-policy`. A new policy is a module in
 `storage_controllers/` that calls `register_store_policy(name, cls)` at
@@ -69,7 +69,7 @@ only one whose objects a P2P adapter can send.
 |---|---|
 | Not a P2P adapter | Always, as under `default` |
 | P2P adapter with `write_enabled=False` | Never. (Under `default` it gets a task that the adapter completes as a 0-byte no-op.) |
-| P2P adapters with `write_enabled=True` | Exactly **one** of them, and only when `used / total` of the local DRAM L1 is at or above that adapter's `write_l1_usage_threshold` |
+| P2P adapters with `write_enabled=True` | The one the key's request names (see below). Keys whose request names no peer: exactly **one** of them, and only when `used / total` of the local DRAM L1 is at or above that adapter's `write_l1_usage_threshold` |
 
 The write-enabled peers take turns: a counter advances each time a task is
 sent to a peer, so tasks spread evenly without the policy tracking peer
@@ -77,10 +77,42 @@ capacity. A task is not retried on another peer when the chosen one rejects
 it; the objects then simply stay local.
 
 `select_l1_deletions(keys, adapter)` returns every key when `adapter` is a
-write-enabled P2P adapter and nothing otherwise. The store controller defers
-the deletion of a key a reader still holds.
+write-enabled P2P adapter, except keys that name a peer, and nothing
+otherwise. The store controller defers the deletion of a key a reader still
+holds.
 
-What this adds up to:
+### A request can name the peer
+
+Usage-based placement does not know who reads an object next. With
+disaggregated prefill the router does: it picked the decode node. The prefill
+request carries that node's instance id in `kv_transfer_params`:
+
+```json
+{"kv_transfer_params": {"lmcache.p2p.store_to": "<decode instance id>"}}
+```
+
+`lmcache.*` entries already travel from the engine connector to
+`ObjectKey.extra_attributes`, so the policy reads the name from each key and
+matches it with `P2PL2AdapterConfig.peer_instance_id`. No request message
+changes. Without `--enable-p2p-write` the name has no effect: a request cannot
+make a server write into a peer when its operator did not allow it.
+
+- The key goes to that peer whatever the L1 usage. A batch can hold keys of
+  several requests, so keys are split by the peer they name.
+- It is a **copy**: `select_l1_deletions` keeps the local object, because the
+  prefill node reuses the prefix for its next request.
+- A name that matches no write-enabled peer (not discovered yet, gone, or a
+  typo) leaves the key local. The usage rule does not apply to it: on the named
+  node itself the node's own name matches no peer, and KV that was just copied
+  there must not move on when that node runs full.
+
+The engine stores a long prompt chunk by chunk while it computes the rest, so
+most chunks can reach the decode node before prefill ends. Nothing
+depends on the copy: a chunk that did not arrive is read from the prefill node
+by the normal lookup. Only newly written objects are sent; a prefix the prefill
+node already held is also left to that lookup.
+
+What the usage rule adds up to:
 
 ```
           local DRAM L1 usage

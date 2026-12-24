@@ -145,3 +145,17 @@ def test_broken_run_is_rejected(
     break_run(fill, replay)
 
     assert p2p_write_verify.verify(fill, replay, USAGE_THRESHOLD, MIN_HIT_RATIO)
+
+
+@pytest.mark.parametrize(
+    ("on_main", "on_peer", "accepted"), [(4, 4, True), (4, 0, False), (0, 4, False)]
+)
+def test_a_prompt_that_names_the_peer_must_be_on_both_servers(
+    on_main: int, on_peer: int, accepted: bool
+) -> None:
+    fill, _ = _healthy_run()
+    row = dataclasses.replace(
+        fill[-1], main_objects_added=on_main, peer_objects_added=on_peer
+    )
+
+    assert (p2p_write_verify.verify_copy(row) == []) is accepted

@@ -10,6 +10,9 @@ together hold more KV than the main server's L1 can. Replay: every prompt is
 sent again. The engine runs without its own prefix cache, so each cached token
 on replay was served by LMCache.
 
+Copy: one more prompt names the peer in ``kv_transfer_params``. Its KV must end
+up on both servers.
+
 All checks run before the script exits, and the per-request rows are written
 to ``<results-dir>/p2p_write.json``.
 """
@@ -87,6 +90,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--engine-url", required=True)
     parser.add_argument("--main-url", required=True, help="main server HTTP API")
     parser.add_argument("--peer-url", required=True, help="peer server HTTP API")
+    parser.add_argument("--peer-instance-id", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--usage-threshold", type=float, required=True)
     parser.add_argument("--results-dir", required=True)
@@ -164,7 +168,12 @@ def _settle(args: argparse.Namespace) -> tuple[ServerState, ServerState]:
     return _wait_until(args, idle, "the servers did not become idle")
 
 
-def _send(args: argparse.Namespace, prompt: int, expect_new_objects: bool) -> Row:
+def _send(
+    args: argparse.Namespace,
+    prompt: int,
+    expect_new_objects: bool,
+    store_to: str | None = None,
+) -> Row:
     main_before, peer_before = _settle(args)
     body = {
         "model": args.model,
@@ -176,6 +185,8 @@ def _send(args: argparse.Namespace, prompt: int, expect_new_objects: bool) -> Ro
         "kv_transfer_params": {"cached_token_stats": True},
         "chat_template_kwargs": {"enable_thinking": False},
     }
+    if store_to is not None:
+        body["kv_transfer_params"]["lmcache.p2p.store_to"] = store_to
     request = urllib.request.Request(
         f"{args.engine_url}/v1/chat/completions",
         data=json.dumps(body).encode(),
@@ -308,9 +319,27 @@ def verify(
     return failures
 
 
+def verify_copy(row: Row) -> list[str]:
+    """Check a new prompt whose request named the peer.
+
+    Args:
+        row: The prompt's row.
+
+    Returns:
+        One message if the two servers did not store the same number of
+        objects; empty otherwise.
+    """
+    if row.main_objects_added == row.peer_objects_added > 0:
+        return []
+    return [
+        f"prompt {row.prompt} named the peer, but {row.main_objects_added} objects "
+        f"were stored on the main server and {row.peer_objects_added} on the peer"
+    ]
+
+
 def main() -> None:
-    """Run the fill and the replay against live servers and exit non-zero on
-    a failed check."""
+    """Run the fill, the replay and the copy against live servers and exit
+    non-zero on a failed check."""
     args = _parse_args()
 
     fill: list[Row] = []
@@ -327,6 +356,11 @@ def main() -> None:
         replay.append(row)
         _print_row("replay", row, first.stored_on)
 
+    copied = _send(
+        args, args.max_prompts, expect_new_objects=True, store_to=args.peer_instance_id
+    )
+    _print_row("copy", copied, copied.stored_on)
+
     results = Path(args.results_dir) / "p2p_write.json"
     results.parent.mkdir(parents=True, exist_ok=True)
     results.write_text(
@@ -334,6 +368,7 @@ def main() -> None:
             {
                 "fill": [asdict(row) for row in fill],
                 "replay": [asdict(row) for row in replay],
+                "copy": asdict(copied),
             },
             indent=1,
         ),
@@ -341,6 +376,7 @@ def main() -> None:
     )
 
     failures = verify(fill, replay, args.usage_threshold, args.min_hit_ratio)
+    failures += verify_copy(copied)
     for failure in failures:
         print(f"FAIL: {failure}")
     if failures:
@@ -349,7 +385,8 @@ def main() -> None:
     print(
         f"PASS: {len(fill)} prompts, {last.main_objects} objects on the main "
         f"server and {last.peer_objects} on the headless peer; every prompt "
-        "was served from LMCache on replay"
+        "was served from LMCache on replay, and the prompt that named the peer "
+        "is on both servers"
     )
 
 

@@ -175,11 +175,12 @@ class _PeerContext:
         self.storage_manager = storage_manager
 
 
-def _key(i: int) -> ObjectKey:
+def _key(i: int, store_to: str | None = None) -> ObjectKey:
     return ObjectKey(
         chunk_hash=ObjectKey.IntHash2Bytes(i),
         model_name="test_model",
         kv_rank=0,
+        extra_attributes={"lmcache.p2p.store_to": store_to} if store_to else None,
     )
 
 
@@ -488,9 +489,12 @@ def _write_objects(sm: StorageManager, keys: list[ObjectKey], first_value: int) 
     sm.finish_write(keys, owners)
 
 
-def test_p2p_store_policy_keeps_objects_local_until_the_usage_threshold() -> None:
+def test_p2p_store_policy_moves_above_the_threshold_and_copies_to_a_named_peer() -> (
+    None
+):
     main_pages = 16
     kept = [_key(i) for i in range(4)]
+    named = [_key(50 + i, store_to="peer-node") for i in range(2)]
     spilled = [_key(100 + i) for i in range(8)]
     spilled_values = list(range(11, 19))
 
@@ -515,6 +519,7 @@ def test_p2p_store_policy_keeps_objects_local_until_the_usage_threshold() -> Non
                     peer.tc_url,
                     write_enabled=True,
                     write_l1_usage_threshold=0.5,
+                    peer_instance_id="peer-node",
                 )
             )
 
@@ -531,7 +536,13 @@ def test_p2p_store_policy_keeps_objects_local_until_the_usage_threshold() -> Non
             )
             time.sleep(0.05)
 
-            # Three quarters used once these are written: they go to the peer
+            # Still below the threshold, but the request names the peer.
+            _write_objects(main_sm, named, first_value=5)
+            assert _poll(lambda: _l1_values(peer.l1, named) == [5, 6] or None), (
+                "objects should be copied to the peer their request names"
+            )
+
+            # Above the threshold once these are written: they go to the peer
             # and leave the main L1.
             _write_objects(main_sm, spilled, first_value=spilled_values[0])
             assert _poll(
@@ -544,6 +555,7 @@ def test_p2p_store_policy_keeps_objects_local_until_the_usage_threshold() -> Non
                 )
             ), "objects written above the threshold should move to the peer"
             assert _l1_values(main_l1, kept) == [1, 2, 3, 4]
+            assert _l1_values(main_l1, named) == [5, 6]
             assert _l1_values(peer.l1, kept) == [None] * len(kept)
 
             # The moved objects are served back from the peer.

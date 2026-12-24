@@ -4,7 +4,8 @@ P2P Deployment Scenarios
 ========================
 
 :doc:`p2p` explains how P2P KV cache sharing works and lists its flags. This
-page shows the two ways to deploy it and when to use each.
+page shows the two ways to deploy it and when to use each, and how a
+disaggregated prefill router can use it to send KV ahead.
 
 .. list-table::
    :header-rows: 1
@@ -234,6 +235,53 @@ On a headless peer, the object count and memory usage of its L1
 up, although the peer serves no engine. The Prometheus metric
 ``lmcache_mp_l1_staging_bytes`` on a peer shows buffers that are being written
 right now; it returns to zero between batches.
+
+Sending KV to the decode node during prefill
+--------------------------------------------
+
+In a disaggregated prefill setup whose nodes share KV over P2P, the decode
+node by default starts to read when it gets the request, which is after the
+whole prefill. The router already knows which decode node it chose, so it can
+name that node in the prefill request, by the ``--instance-id`` of its LMCache
+server:
+
+.. code-block:: json
+
+   {
+     "model": "<model>", "prompt": "...", "max_tokens": 1,
+     "kv_transfer_params": {"lmcache.p2p.store_to": "<decode instance id>"}
+   }
+
+The prefill server copies each chunk to that node as soon as the engine has
+stored it. The engine stores a long prompt in steps, so most of the KV arrives
+while prefill is still running.
+
+* Start the prefill servers with ``--enable-p2p-write`` and the decode servers
+  without it. Without the option the name has no effect.
+* The option also moves other objects to peers when the prefill server's L1
+  fills up, and selects the ``skip_l1`` prefetch policy, as described above.
+  Set ``--p2p-write-l1-usage-threshold 1.0`` to move them only when L1 is
+  completely full, and ``--l2-prefetch-policy retain`` to keep prefixes read
+  from peers or L2. The server logs a warning about each of these two values at
+  startup; both are expected here.
+* The name must be an instance id that the coordinator lists. Any other name is
+  ignored without an error, and the decode node reads as usual. To check that
+  copies arrive, watch ``lmcache_mp_l1_staging_bytes`` on the decode server
+  during a prefill.
+* This works with the vLLM connector. The SGLang and TensorRT-LLM integrations
+  do not pass the name on, and with ``lmcache.mp.lazy_offload`` the engine
+  stores too late for the KV to arrive during prefill.
+* The copy is best effort. A lookup that arrives while chunks are still being
+  written waits for them, for about a second at most. A chunk that was not sent,
+  because the decode node is full or the name is unknown, is read from the
+  prefill node as usual. The prefill node keeps its own copy.
+* Only newly computed chunks are sent. A prefix the prefill node already had
+  cached is read by the decode node as usual.
+* Size the decode server's L1 for the KV of every request between the start of
+  its prefill and its decode. What is pushed too early for the L1 to hold is
+  evicted again and then read a second time.
+* Let the router set or remove ``lmcache.p2p.store_to``. A client that can set
+  it chooses which node's memory its KV takes.
 
 Measured on two nodes
 ---------------------

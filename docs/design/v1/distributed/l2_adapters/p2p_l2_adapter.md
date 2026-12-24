@@ -346,6 +346,10 @@ and default to the values shown. The adapter itself does not read
 store policy sends objects to this adapter (see
 [`storage_controllers/store_policy.md`](../storage_controllers/store_policy.md)).
 
+The P2P controller also sets `peer_instance_id`, the name by which a request can
+choose this peer. The JSON form does not take it, so a peer configured that way
+cannot be named.
+
 The adapters the P2P controller creates for discovered peers take the three
 values from the server's P2P flags: `--enable-p2p-write`,
 `--p2p-store-timeout` and `--p2p-write-l1-usage-threshold`. Without

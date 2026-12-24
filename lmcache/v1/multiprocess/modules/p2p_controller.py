@@ -835,6 +835,7 @@ class P2PController(DiscoverableModule, EngineModule):
             write_l1_usage_threshold=self._p2p_config.write_l1_usage_threshold,
             # Every node uses the same L1 read TTL, so the local one is the peer's.
             read_ttl_s=l1_info.read_ttl_seconds,
+            peer_instance_id=inst.instance_id,
         )
         try:
             adapter_id = self._ctx.storage_manager.add_l2_adapter(config)

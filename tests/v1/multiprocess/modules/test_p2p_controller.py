@@ -874,6 +874,7 @@ def test_new_peer_adapter_follows_the_p2p_write_settings():
     assert config.write_enabled is True
     assert config.store_timeout_s == 12.0
     assert config.write_l1_usage_threshold == 0.5
+    assert config.peer_instance_id == "peerA"
 
 
 def test_peer_adapter_does_not_write_by_default():

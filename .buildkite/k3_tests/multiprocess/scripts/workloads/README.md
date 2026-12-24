@@ -58,7 +58,8 @@ servers on localhost:
   plus a headless peer server with no engine. Prompts fill the main server's
   small L1 past the usage threshold; the early ones must stay local, the later
   ones must land on the peer, and all of them must be served from LMCache on
-  replay. Requests and checks are in `p2p_write_verify.py`; its verdict runs on
+  replay. A last prompt names the peer in its request and must be stored on both
+  servers. Requests and checks are in `p2p_write_verify.py`; its verdict runs on
   CPU with recorded rows (`tests/ci/test_p2p_write_verify.py`).
 
 The harness converts a test name from underscores to hyphens and discovers the

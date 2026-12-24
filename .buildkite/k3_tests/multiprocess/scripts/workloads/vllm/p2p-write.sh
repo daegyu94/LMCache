@@ -21,6 +21,8 @@
 #   3. Replay: every prompt is sent again and must be served from LMCache with
 #      the same answer, including the prompts whose KV exists only on the peer.
 #      The replay must not change which server holds which object.
+#   4. Copy: one more prompt names the peer in its request; its KV must be
+#      stored on both servers.
 #
 # Self-contained: launches every process itself and records PIDs in the shared
 # PID file so cleanup.sh tears them down on exit.
@@ -167,6 +169,7 @@ if ! python3 "${SCRIPT_DIR}/p2p_write_verify.py" \
         --engine-url "http://127.0.0.1:${ENGINE_PORT}" \
         --main-url "$MAIN_HTTP_URL" \
         --peer-url "$PEER_HTTP_URL" \
+        --peer-instance-id "p2p-write-peer-${BUILD_ID}" \
         --model "$MODEL" \
         --usage-threshold "$P2P_WRITE_USAGE_THRESHOLD" \
         --results-dir "$RESULTS_DIR/p2p_write"; then
