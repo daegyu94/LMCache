@@ -10,8 +10,8 @@ together hold more KV than the main server's L1 can. Replay: every prompt is
 sent again. The engine runs without its own prefix cache, so each cached token
 on replay was served by LMCache.
 
-Copy: one more prompt names the peer in ``kv_transfer_params``. Its KV must end
-up on both servers.
+Copy: one more prompt names the peer in ``kv_transfer_params``. All its KV must
+reach the peer, and stay on the main server as well while its L1 has room.
 
 All checks run before the script exits, and the per-request rows are written
 to ``<results-dir>/p2p_write.json``.
@@ -319,21 +319,29 @@ def verify(
     return failures
 
 
-def verify_copy(row: Row) -> list[str]:
+def verify_copy(row: Row, usage_threshold: float) -> list[str]:
     """Check a new prompt whose request named the peer.
 
     Args:
         row: The prompt's row.
+        usage_threshold: The main server's ``--p2p-write-l1-usage-threshold``.
 
     Returns:
-        One message if the two servers did not store the same number of
-        objects; empty otherwise.
+        One message if the peer did not get every object, or if the main
+        server dropped its copies below the threshold or kept them all above
+        it; empty otherwise.
     """
-    if row.main_objects_added == row.peer_objects_added > 0:
-        return []
+    kept, sent = row.main_objects_added, row.peer_objects_added
+    if 0 <= kept <= sent and sent > 0:
+        # Usage the main L1 would have reached had it kept the whole prompt.
+        dropped_bytes = row.peer_used_bytes_added * (sent - kept) / sent
+        usage_if_kept = (row.main_used_bytes + dropped_bytes) / row.main_total_bytes
+        if (kept == sent) == (usage_if_kept < usage_threshold):
+            return []
     return [
-        f"prompt {row.prompt} named the peer, but {row.main_objects_added} objects "
-        f"were stored on the main server and {row.peer_objects_added} on the peer"
+        f"prompt {row.prompt} named the peer: {sent} objects were stored there and "
+        f"{kept} stayed on the main server, whose L1 is {row.main_usage:.0%} used "
+        f"(threshold {usage_threshold:.0%})"
     ]
 
 
@@ -376,7 +384,7 @@ def main() -> None:
     )
 
     failures = verify(fill, replay, args.usage_threshold, args.min_hit_ratio)
-    failures += verify_copy(copied)
+    failures += verify_copy(copied, args.usage_threshold)
     for failure in failures:
         print(f"FAIL: {failure}")
     if failures:
@@ -386,7 +394,7 @@ def main() -> None:
         f"PASS: {len(fill)} prompts, {last.main_objects} objects on the main "
         f"server and {last.peer_objects} on the headless peer; every prompt "
         "was served from LMCache on replay, and the prompt that named the peer "
-        "is on both servers"
+        "is stored there"
     )
 
 

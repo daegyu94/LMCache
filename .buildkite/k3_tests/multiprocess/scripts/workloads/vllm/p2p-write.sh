@@ -21,8 +21,8 @@
 #   3. Replay: every prompt is sent again and must be served from LMCache with
 #      the same answer, including the prompts whose KV exists only on the peer.
 #      The replay must not change which server holds which object.
-#   4. Copy: one more prompt names the peer in its request; its KV must be
-#      stored on both servers.
+#   4. Copy: one more prompt names the peer in its request; its KV must all
+#      reach the peer, and leave the main server only above the threshold.
 #
 # Self-contained: launches every process itself and records PIDs in the shared
 # PID file so cleanup.sh tears them down on exit.

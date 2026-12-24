@@ -323,14 +323,20 @@ class TestP2PStorePolicyDeletions:
 
         assert result == (keys if deleted else [])
 
-    def test_keys_stored_into_their_named_peer_stay_local(self):
-        """The named peer gets a copy; keys it took under pressure move."""
-        policy = make_p2p_policy(used_bytes=900)
+    @pytest.mark.parametrize(
+        ("used_bytes", "named_deleted"), [(699, False), (700, True)]
+    )
+    def test_named_peer_holds_the_only_copy_from_the_usage_threshold_on(
+        self, used_bytes: int, named_deleted: bool
+    ):
+        """Below the threshold both nodes keep a key its request sent to a
+        peer. A key that names no peer was moved, so it always goes."""
+        policy = make_p2p_policy(used_bytes=used_bytes)
         named, moved = make_object_key(0, "node0"), make_object_key(1)
 
         result = policy.select_l1_deletions([named, moved], make_peer_descriptor(0))
 
-        assert result == [moved]
+        assert result == ([named, moved] if named_deleted else [moved])
 
     def test_empty_name_does_not_match_a_peer_without_an_id(self):
         """An empty name is no name: the key was moved, so it is dropped."""

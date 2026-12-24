@@ -77,9 +77,9 @@ capacity. A task is not retried on another peer when the chosen one rejects
 it; the objects then simply stay local.
 
 `select_l1_deletions(keys, adapter)` returns every key when `adapter` is a
-write-enabled P2P adapter, except keys that name a peer, and nothing
-otherwise. The store controller defers the deletion of a key a reader still
-holds.
+write-enabled P2P adapter, except keys that name a peer while usage is below
+the threshold, and nothing otherwise. The store controller defers the deletion
+of a key a reader still holds.
 
 ### A request can name the peer
 
@@ -99,8 +99,12 @@ make a server write into a peer when its operator did not allow it.
 
 - The key goes to that peer whatever the L1 usage. A batch can hold keys of
   several requests, so keys are split by the peer they name.
-- It is a **copy**: `select_l1_deletions` keeps the local object, because the
-  prefill node reuses the prefix for its next request.
+- Below the threshold it is a **copy**: `select_l1_deletions` keeps the local
+  object, because the prefill node reuses the prefix for its next request.
+- At or above the threshold it is a **move**, as for other keys: once the peer
+  has the object, the local copy is dropped. Two copies would make the prefill
+  node evict objects that may live nowhere else. The usage is read when the
+  store completes, so an object is dropped only if space is short at that time.
 - A name that matches no write-enabled peer (not discovered yet, gone, or a
   typo) leaves the key local. The usage rule does not apply to it: on the named
   node itself the node's own name matches no peer, and KV that was just copied

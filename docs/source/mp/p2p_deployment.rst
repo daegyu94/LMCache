@@ -260,7 +260,7 @@ while prefill is still running.
   without it. Without the option the name has no effect.
 * The option also moves other objects to peers when the prefill server's L1
   fills up, and selects the ``skip_l1`` prefetch policy, as described above.
-  Set ``--p2p-write-l1-usage-threshold 1.0`` to move them only when L1 is
+  Set ``--p2p-write-l1-usage-threshold 1.0`` to move objects only when L1 is
   completely full, and ``--l2-prefetch-policy retain`` to keep prefixes read
   from peers or L2. The server logs a warning about each of these two values at
   startup; both are expected here.
@@ -274,7 +274,10 @@ while prefill is still running.
 * The copy is best effort. A lookup that arrives while chunks are still being
   written waits for them, for about a second at most. A chunk that was not sent,
   because the decode node is full or the name is unknown, is read from the
-  prefill node as usual. The prefill node keeps its own copy.
+  prefill node as usual.
+* The prefill node keeps its own copy while its L1 is used below
+  ``--p2p-write-l1-usage-threshold``. From there on it drops a chunk once the
+  decode node has it, and reads it back from there when a later prompt needs it.
 * Only newly computed chunks are sent. A prefix the prefill node already had
   cached is read by the decode node as usual.
 * Size the decode server's L1 for the KV of every request between the start of

@@ -8,8 +8,9 @@ local copy is dropped. L2 adapters that are not P2P adapters are treated as by
 the default policy.
 
 A request can also name the peer that will read its KV next, such as the decode
-node of a disaggregated prefill. Its objects are copied there as soon as they
-are written, whatever the usage.
+node of a disaggregated prefill. Its objects are stored there as soon as they
+are written, whatever the usage. The local copy stays unless the usage has
+reached the threshold.
 """
 
 # First Party
@@ -30,7 +31,7 @@ from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
 # The L1 whose objects a P2P adapter can transfer: the local DRAM L1.
 _LOCAL_DRAM = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
 
-# Request config naming the instance id of the peer to copy the KV to.
+# Request config naming the instance id of the peer to store the KV into.
 _STORE_TO_KEY = "lmcache.p2p.store_to"
 
 
@@ -109,8 +110,7 @@ class P2PStorePolicy(StorePolicy):
                     break
 
         peer_index, peer_config = peers[self._next_peer % len(peers)]
-        used_bytes, total_bytes = self._local_dram_l1.get_memory_usage()
-        if unnamed and used_bytes >= peer_config.write_l1_usage_threshold * total_bytes:
+        if unnamed and self._is_above_threshold(self._local_dram_l1, peer_config):
             self._next_peer += 1
             targets.setdefault(peer_index, []).extend(unnamed)
         return targets
@@ -129,11 +129,22 @@ class P2PStorePolicy(StorePolicy):
 
         Returns:
             When ``adapter`` stores into a peer, the keys whose request names
-            no peer; otherwise none.
+            no peer, plus the named ones when the local DRAM L1's used
+            fraction is now at or above the adapter's
+            ``write_l1_usage_threshold``; otherwise none.
         """
-        if _peer_write_config(adapter) is None:
+        config = _peer_write_config(adapter)
+        if config is None or self._local_dram_l1 is None:
             return []
+        if self._is_above_threshold(self._local_dram_l1, config):
+            return list(keys)
         return [key for key in keys if not key.extra_attributes.get(_STORE_TO_KEY)]
+
+    @staticmethod
+    def _is_above_threshold(l1: L1ManagerInterface, config: P2PL2AdapterConfig) -> bool:
+        """Return whether ``l1`` is used up to the adapter's threshold."""
+        used_bytes, total_bytes = l1.get_memory_usage()
+        return used_bytes >= config.write_l1_usage_threshold * total_bytes
 
 
 register_store_policy("p2p", P2PStorePolicy)

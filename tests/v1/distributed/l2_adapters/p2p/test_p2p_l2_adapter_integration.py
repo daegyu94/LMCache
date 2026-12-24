@@ -497,6 +497,7 @@ def test_p2p_store_policy_moves_above_the_threshold_and_copies_to_a_named_peer()
     named = [_key(50 + i, store_to="peer-node") for i in range(2)]
     spilled = [_key(100 + i) for i in range(8)]
     spilled_values = list(range(11, 19))
+    named_late = [_key(200, store_to="peer-node")]
 
     with _peer_side() as peer:
         main_sm = _make_storage_manager(
@@ -572,6 +573,19 @@ def test_p2p_store_policy_moves_above_the_threshold_and_copies_to_a_named_peer()
                 assert torch.all(tensor == value)
             del objects
             main_sm.finish_read(spilled)
+
+            # The objects read back fill the main L1 above the threshold: a
+            # named key now leaves it as well.
+            _write_objects(main_sm, named_late, first_value=30)
+            assert _poll(
+                lambda: (
+                    (
+                        _l1_values(peer.l1, named_late) == [30]
+                        and _l1_values(main_l1, named_late) == [None]
+                    )
+                    or None
+                )
+            ), "a named key should leave the main L1 above the threshold"
         finally:
             # As the P2P controller does: the peer adapter goes away before
             # the storage manager closes.
