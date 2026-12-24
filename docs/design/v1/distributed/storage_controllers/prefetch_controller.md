@@ -78,8 +78,8 @@ start() / stop()
 (an empty `allowed_l2_memory_tags`), or no L2 adapter is attached, the request
 is served from L1 on the calling thread and
 its result is queryable when the call returns. Otherwise it is queued for the
-background loop and admitted in arrival order under the in-flight watermark
-(see [Admission](#admission)).
+background loop and admitted in arrival order, except for requests that wait for
+a peer's write, under the in-flight watermark (see [Admission](#admission)).
 
 A caller that wants to be told when a request progresses, instead of polling
 `query_prefetch_result`, sets the spec's completion callbacks:
@@ -166,6 +166,21 @@ count, so a burst stays inside the budget.
 Its prefix leg was charged at the worst case of the whole prompt, so it fits
 once in-flight lookups settle, provided the caller submits only what it will
 use: CacheBlend resolves overlapping matches before it submits.
+
+**Keys a peer is writing.** A request with a key that a peer is writing to a
+readable L1 is set aside until the write ends, and then hits L1. Started at
+once, it would miss the staged object, reserve a second buffer for the same
+bytes and load them again; in an L1 without room for both, it would fail.
+Requests behind it are not held up. The loop asks the L1 managers
+(`has_unfinished_write`) after every wakeup and at the poll timeout, and queues
+the request after one second (`_MAX_WRITE_WAIT_S`) whatever the peers do, or at
+most one poll later. A write that began more than a second ago is not waited for
+either, so an abandoned one does not delay each later request for its key. A
+request that waited is queued behind those admitted meanwhile. Two cases do not
+wait: writes of this node (an engine that stores a long prompt would hold every
+other request for it for the whole second, and a load can take longer than a
+second load of the key), and `HIGH` requests, whose lookup already holds read
+locks.
 
 The check runs at the end of every loop iteration, so a completed load (which
 wakes the loop) admits the next requests immediately. Staging held only by
@@ -322,6 +337,8 @@ Gauges: `lmcache_mp.num_inflight_l2_loads`,
   resident object as it is. If another request loaded that object as
   temporary, the cell is reported as a hit, but the object is freed when its
   last reader releases it, so a warm prefetch can leave the key out of L1.
+- **Waiting for a write is all or nothing.** One key being written holds the
+  whole request, also when the write lies past the prefix the request can hit.
 - **Uniform rows.** Every key group has the same number of keys.
 
 ## Contract-anchoring tests

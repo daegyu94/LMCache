@@ -192,6 +192,26 @@ def test_tags_are_independent_writers(l1: L1ManagerInterface) -> None:
     assert l1.finish_write([key(4)], tag="a") == {key(4): L1Error.SUCCESS}
 
 
+def test_unfinished_write_is_reported_per_tag(l1: L1ManagerInterface) -> None:
+    a, b, other = key(6), key(7), key(8)
+    l1.reserve_write([a, b], [False] * 2, LAYOUT, tag="x")
+
+    assert l1.has_unfinished_write([other, a], "x", 60)
+    assert not l1.has_unfinished_write([a, b], "y", 60)
+    assert not l1.has_unfinished_write([other], "x", 60)
+    assert not l1.has_unfinished_write([a], "x", 0)  # reserved longer ago
+
+    l1.finish_write([a], tag="x")
+    assert not l1.has_unfinished_write([a], "x", 60)
+    assert l1.has_unfinished_write([a, b], "x", 60)
+    l1.finish_write_and_delete([b], tag="x")
+    assert not l1.has_unfinished_write([a, b], "x", 60)
+
+    # Readable already, whatever another writer of the key does.
+    l1.reserve_write([a], [False], LAYOUT, tag="x", allow_resident=True)
+    assert not l1.has_unfinished_write([a], "x", 60)
+
+
 def test_medium_specific_calls_are_not_part_of_the_interface() -> None:
     # Device-DAX hot-plug and device ownership live on DevDaxL1Manager only.
     for name in (

@@ -25,6 +25,7 @@ import enum
 import itertools
 import select
 import threading
+import time
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -45,7 +46,11 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
 from lmcache.v1.distributed.error import L1Error
-from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
+from lmcache.v1.distributed.internal_api import (
+    PEER_WRITER_TAG,
+    L1ManagerInterface,
+    L1ManagerListener,
+)
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
 from lmcache.v1.distributed.storage_controller import StorageControllerInterface
 from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
@@ -79,6 +84,10 @@ logger = init_logger(__name__)
 
 # Poll timeout in milliseconds for the prefetch loop
 PREFETCH_LOOP_POLL_TIMEOUT_MS = 500
+
+# How long a request waits for peers' unfinished writes of its keys, and the age
+# from which such a write is taken as abandoned.
+_MAX_WRITE_WAIT_S = 1.0
 
 PrefetchRequestId = int
 
@@ -676,6 +685,11 @@ class PrefetchController(StorageControllerInterface):
         self._high_priority_queue: deque[tuple[PrefetchRequestId, PrefetchTaskSpec]] = (
             deque()
         )
+        # Requests not queued yet, each with the time until which it may wait
+        # for a peer to finish writing one of its keys.
+        self._write_waiting: list[
+            tuple[float, tuple[PrefetchRequestId, PrefetchTaskSpec]]
+        ] = []
 
         # Thread-safe submission queue (external -> background)
         self._submission_lock = threading.Lock()
@@ -859,7 +873,7 @@ class PrefetchController(StorageControllerInterface):
             "thread_alive": is_healthy,
             "inflight_watermark": self._inflight_watermark,
             "submission_queue_size": submission_queue_size,
-            "pending_queue_size": len(self._pending_queue),
+            "pending_queue_size": len(self._pending_queue) + len(self._write_waiting),
             "high_priority_queue_size": len(self._high_priority_queue),
             "in_flight_request_count": len(in_flight),
             "lookup_phase_count": lookup_phase_count,
@@ -939,7 +953,7 @@ class PrefetchController(StorageControllerInterface):
     def _wake_pending_admission(self) -> None:
         # A blocked head stays in the queue until admitted. New requests wake
         # the loop themselves, so a release with empty queues needs no syscall.
-        if self._high_priority_queue or self._pending_queue:
+        if self._high_priority_queue or self._pending_queue or self._write_waiting:
             self._submission_efd.notify()
 
     def start(self) -> None:
@@ -1209,23 +1223,59 @@ class PrefetchController(StorageControllerInterface):
     # =========================================================================
 
     def _drain_submission_queue(self) -> None:
-        """Move items from the thread-safe submission queue to the pending
-        and high-priority queues."""
+        """Move items from the thread-safe submission queue to the loop's own
+        list; ``_queue_unblocked_requests`` queues them."""
         with self._submission_lock:
             items = self._submission_queue
             self._submission_queue = []
-        for item in items:
-            if item[1].priority == PrefetchPriority.HIGH:
+        deadline = time.monotonic() + _MAX_WRITE_WAIT_S
+        self._write_waiting.extend((deadline, item) for item in items)
+
+    def _queue_unblocked_requests(self) -> None:
+        """Move the requests that wait for no peer to the pending and
+        high-priority queues.
+
+        A key a peer has staged is a miss until the write ends, so a request
+        started now would load the same bytes into a second buffer.
+        """
+        still_waiting = []
+        # The list keeps every request during the checks, so that a write that
+        # ends meanwhile wakes the loop.
+        for deadline, item in self._write_waiting:
+            if time.monotonic() < deadline and self._is_blocked_by_write(item[1]):
+                still_waiting.append((deadline, item))
+            elif item[1].priority == PrefetchPriority.HIGH:
                 self._high_priority_queue.append(item)
             else:
                 self._pending_queue.append(item)
+        self._write_waiting = still_waiting
+
+    def _is_blocked_by_write(self, spec: PrefetchTaskSpec) -> bool:
+        """Return whether a peer is writing a key of ``spec`` to an L1 the
+        request may read.
+
+        This node's own writers do not count: an engine that stores a long
+        prompt would hold every other request for it, and a load can take
+        longer than a second load of the key. A ``HIGH`` request never waits:
+        its lookup already holds read locks.
+        """
+        if spec.priority == PrefetchPriority.HIGH:
+            return False
+        return any(
+            manager.has_unfinished_write(row.keys, PEER_WRITER_TAG, _MAX_WRITE_WAIT_S)
+            for manager in self._l1_managers.values()
+            if _tags_allowed(manager.get_memory_tags(), spec.allowed_l1_memory_tags)
+            for row in spec.key_groups
+        )
 
     def _start_pending_requests(self) -> None:
         """Start queued requests while L1 can admit them (see
         ``_can_admit_new_prefetch``): ``HIGH`` priority first, in arrival
-        order, then ``NORMAL`` ones, none of which starts while a ``HIGH`` one
-        waits. Account for outstanding lookups once per non-empty pass.
+        order, then ``NORMAL`` ones, in arrival order except for those that
+        waited for a peer, none of which starts while a ``HIGH`` one waits.
+        Account for outstanding lookups once per non-empty pass.
         """
+        self._queue_unblocked_requests()
         queue = self._high_priority_queue or self._pending_queue
         if not queue:
             return

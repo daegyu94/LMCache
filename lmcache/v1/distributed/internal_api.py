@@ -27,6 +27,12 @@ if TYPE_CHECKING:
 
 L1OperationResult = tuple[L1Error, "MemoryObj | None"]
 
+# L1 write tag of the objects other nodes write into this node's L1. It keeps
+# them apart from the node's own stores: a peer's commit can arrive after its
+# reservation expired, and must not act on a local store that reserved the key
+# since.
+PEER_WRITER_TAG = "p2p"
+
 
 @frozen_interface
 @dataclass(frozen=True)
@@ -404,6 +410,13 @@ class L1ManagerInterface(Protocol):
 
     def get_staging_memory_usage(self) -> int:
         """Return bytes held by uncommitted write reservations."""
+        ...
+
+    def has_unfinished_write(
+        self, keys: list[ObjectKey], tag: str, max_age_s: float
+    ) -> bool:
+        """Whether writer ``tag`` reserved any key that is not resident yet
+        less than ``max_age_s`` seconds ago."""
         ...
 
     def track_prefetch_locked(self, keys: list[ObjectKey]) -> None:

@@ -1910,6 +1910,7 @@ _NOT_RACED_L1_CALLS = frozenset(
         "unregister_listener",
         "get_memory_tags",
         "get_memory_usage",
+        "has_unfinished_write",
         "get_staging_memory_usage",
         "get_prefetch_locked_bytes",
     }

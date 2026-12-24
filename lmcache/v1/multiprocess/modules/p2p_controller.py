@@ -32,7 +32,11 @@ from lmcache.v1.distributed.api import (
     PrefetchHandle,
     PrefetchTaskSpec,
 )
-from lmcache.v1.distributed.internal_api import L1ManagerId, L1MemoryInfo
+from lmcache.v1.distributed.internal_api import (
+    PEER_WRITER_TAG,
+    L1ManagerId,
+    L1MemoryInfo,
+)
 from lmcache.v1.distributed.l2_adapters.config import get_l2_adapter_config_class
 from lmcache.v1.distributed.transfer_channel import (
     delete_transfer_channel_context,
@@ -63,11 +67,6 @@ _MAX_MISSES = 3
 
 # The L1 registered with the transfer channel: the one peers read and write.
 _P2P_L1_TAGS = MemoryTags(segment=MemorySegment.DRAM, residency=MemoryResidency.LOCAL)
-
-# Keeps peer writes apart from this server's own stores. A peer's commit can
-# arrive after its reservation expired, and must not act on a local store that
-# reserved the key since.
-_P2P_WRITER_TAG = "p2p"
 
 
 def _find_p2p_l1(storage_manager: "StorageManager") -> tuple[L1ManagerId, L1MemoryInfo]:
@@ -498,7 +497,7 @@ class P2PController(DiscoverableModule, EngineModule):
             keys,
             layout_desc,
             allowed_l1_memory_tags=frozenset({_P2P_L1_TAGS}),
-            writer_tag=_P2P_WRITER_TAG,
+            writer_tag=PEER_WRITER_TAG,
         )
         addresses: list[TransferChannelAddress] = []
         for key in keys:
@@ -545,12 +544,12 @@ class P2PController(DiscoverableModule, EngineModule):
         storage_manager.finish_write(
             written,
             l1_owners=dict.fromkeys(written, self._p2p_l1_id),
-            writer_tag=_P2P_WRITER_TAG,
+            writer_tag=PEER_WRITER_TAG,
         )
         storage_manager.abort_write(
             failed,
             l1_owners=dict.fromkeys(failed, self._p2p_l1_id),
-            writer_tag=_P2P_WRITER_TAG,
+            writer_tag=PEER_WRITER_TAG,
         )
         return list(succeeded)
 

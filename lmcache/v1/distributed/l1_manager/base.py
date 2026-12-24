@@ -4,9 +4,10 @@
 # Standard
 from abc import abstractmethod
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import count
 import threading
+import time
 import weakref
 
 # First Party
@@ -102,6 +103,9 @@ class L1ObjectState:
     ``_pop_staging``, so a buffer whose logical size is narrowed in
     between (``MemoryObj.set_used_size`` after serialization) does not
     leave phantom staging bytes behind. """
+
+    reserved_at: float = field(default_factory=time.monotonic)
+    """ When the current writer reserved the object. """
 
 
 def l1_mgr_synchronized(func):
@@ -554,6 +558,7 @@ class BaseL1Manager(L1ManagerInterface):
                     tag,
                 )
                 staged.write_lock.lock()
+                staged.reserved_at = time.monotonic()
                 staged.is_temporary = is_temp
                 ret[key] = (L1Error.SUCCESS, staged.memory_obj)
                 successful_keys.append(key)
@@ -1032,6 +1037,33 @@ class BaseL1Manager(L1ManagerInterface):
             in addition to it.
         """
         return self._staging_bytes
+
+    @l1_mgr_synchronized
+    def has_unfinished_write(
+        self, keys: list[ObjectKey], tag: str, max_age_s: float
+    ) -> bool:
+        """Check whether a writer is writing any of the given keys.
+
+        Args:
+            keys: The object keys to check.
+            tag: The writer, as passed to :meth:`reserve_write`.
+            max_age_s: Leave out reservations made at least this many seconds
+                ago, whose writer may be gone.
+
+        Returns:
+            True if ``tag`` holds an unfinished reservation of a key that is
+            not resident. A resident key does not count: it can be read
+            whatever its writers do.
+        """
+        if not self._staging:
+            return False
+        oldest = time.monotonic() - max_age_s
+        return any(
+            staged.reserved_at > oldest
+            for key in keys
+            if key not in self._objects
+            and (staged := self._get_staging(key, tag)) is not None
+        )
 
     @l1_mgr_synchronized
     def track_prefetch_locked(self, keys: list[ObjectKey]) -> None:
