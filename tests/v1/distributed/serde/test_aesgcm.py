@@ -10,6 +10,7 @@ the public interface.
 import ctypes
 import os
 import tempfile
+import tracemalloc
 
 # Third Party
 from cryptography.exceptions import InvalidTag
@@ -313,6 +314,15 @@ def test_factory_unsupported_provider():
         )
 
 
+def test_factory_rejects_old_cryptography(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An install without the needed version fails at startup, not on each store."""
+    monkeypatch.setattr("lmcache.v1.distributed.serde.aesgcm.AESGCM", object)
+    with pytest.raises(RuntimeError, match="cryptography>=50"):
+        create_serde_processor(
+            SerdeConfig(type="aesgcm", kwargs={"master_key_path": "unused"})
+        )
+
+
 @pytest.mark.parametrize("size", [0, 1, 65537])
 @pytest.mark.parametrize("key_len", [16, 32])
 def test_roundtrip_with_readonly_buffer_windows(size: int, key_len: int) -> None:
@@ -341,8 +351,8 @@ def test_roundtrip_with_readonly_buffer_windows(size: int, key_len: int) -> None
 
 
 @pytest.mark.parametrize("tamper", ["nonce", "ciphertext", "tag", "identity"])
-def test_authentication_failure_preserves_destination(tamper: str) -> None:
-    """Unauthenticated plaintext must never overwrite the destination buffer."""
+def test_authentication_failure_zeroes_destination(tamper: str) -> None:
+    """Unauthenticated plaintext must not stay in the destination buffer."""
     serializer, deserializer = _serde()
     key = _key()
     plaintext = b"cached-kv" * 128
@@ -353,7 +363,25 @@ def test_authentication_failure_preserves_destination(tamper: str) -> None:
         offset = {"nonce": 1, "ciphertext": 13, "tag": len(frame) - 1}[tamper]
         frame[offset] ^= 1
     dst = _WindowBuf(b"\xee" * len(plaintext), b"prefix", b"suffix")
-    before = dst.buf
     with pytest.raises(InvalidTag):
         deserializer.deserialize(_ByteBuf(frame), dst, key)  # type: ignore[arg-type]
-    assert dst.buf == before
+    assert dst.buf == b"prefix" + bytes(len(plaintext)) + b"suffix"
+
+
+def test_transforms_do_not_allocate_payload_sized_buffers() -> None:
+    """Both directions write straight into the destination, without a copy."""
+    serializer, deserializer = _serde()
+    key = _key()
+    size = 4 << 20
+    src = _ByteBuf(os.urandom(size))
+    frame = _ByteBuf(bytes(size + _FRAME_OVERHEAD))
+    dst = _ByteBuf(bytes(size))
+    tracemalloc.start()
+    try:
+        serializer.serialize(src, frame, key)  # type: ignore[arg-type]
+        deserializer.deserialize(frame, dst, key)  # type: ignore[arg-type]
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < size // 4
+    assert dst.buf == src.buf

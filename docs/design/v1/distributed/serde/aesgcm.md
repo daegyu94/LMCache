@@ -97,17 +97,18 @@ mirroring how `fp8` reads its length from `dst`.
 
 ### Buffer ownership
 
-Encryption and decryption pass contiguous byte views directly to `AESGCM`
-using its buffer-input support (`cryptography>=40`).
-This avoids copying the plaintext on store, and avoids copying both the padded
-load buffer and its ciphertext slice on load. Views are cast to native `B`
+Both directions pass contiguous byte views to `AESGCM.encrypt_into` and
+`decrypt_into`, so the result is written straight into the destination without a
+payload-sized allocation. `cryptography>=50` is required: it is the first
+release whose AES-GCM releases the GIL, which `max_workers` needs. Views are cast to native `B`
 format because allocator-backed buffers may expose a ctypes `<B` format.
-The caller keeps source buffers read-locked for the synchronous transform.
+The caller keeps both buffers locked during the transform.
 
-The authenticated result still lives in the bytes object returned by `AESGCM`.
-Decryption copies that result into the destination only after authentication
-succeeds. An invalid tag or object identity therefore leaves the destination
-unchanged. The frame format and per-object authentication are unchanged.
+Decryption therefore writes to the destination before the tag is checked. On an
+invalid tag or object identity the destination is zeroed and `InvalidTag` is
+raised. The prefetch controller stages the destination under its write lock and
+discards it when the load fails, so no reader sees either state. The frame
+format and per-object authentication are unchanged.
 
 ## Keys: `cache_salt` is the selector, not the key
 

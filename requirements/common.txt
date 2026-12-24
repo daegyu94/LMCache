@@ -3,7 +3,7 @@ aiofiles
 blake3
 aiohttp
 awscrt
-cryptography>=40
+cryptography>=50
 cufile-python
 fastapi
 httpx

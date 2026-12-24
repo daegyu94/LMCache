@@ -15,6 +15,7 @@ import os
 import struct
 
 # Third Party
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import torch
 
@@ -116,16 +117,17 @@ class AesGcmSerializer(Serializer):
         """
         dek = self._keys.get_key(key.cache_salt)
         iv = os.urandom(_IV_LEN)
-        ciphertext = AESGCM(dek).encrypt(
-            iv, memoryview(src.byte_array).cast("B"), _associated_data(key.identity)
-        )
         # Cast to native "B": MemoryObj.byte_array is a ctypes-backed memoryview
         # with format "<B", which does not support slice assignment.
+        plaintext = memoryview(src.byte_array).cast("B")
         out = memoryview(dst.byte_array).cast("B")
+        frame_end = _HDR_LEN + len(plaintext) + _TAG_LEN
         out[0:1] = bytes((_VERSION,))
         out[1:_HDR_LEN] = iv
-        out[_HDR_LEN : _HDR_LEN + len(ciphertext)] = ciphertext
-        return _HDR_LEN + len(ciphertext)
+        AESGCM(dek).encrypt_into(
+            iv, plaintext, _associated_data(key.identity), out[_HDR_LEN:frame_end]
+        )
+        return frame_end
 
     def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
         """Return exact framed size: plaintext + version + IV + tag.
@@ -155,7 +157,7 @@ class AesGcmDeserializer(Deserializer):
         Args:
             src: Source byte buffer holding the stored frame (may be padded).
             dst: Destination KV buffer (write-locked); its size is the plaintext
-                length.
+                length. Zeroed if authentication fails.
             key: Object key; ``key.cache_salt`` selects the decryption key and
                 ``key.identity`` must match the key the frame was stored under.
 
@@ -172,12 +174,17 @@ class AesGcmDeserializer(Deserializer):
         if len(blob) < frame_end or blob[0] != _VERSION:
             raise ValueError("aesgcm serde: malformed frame or unknown version")
         dek = self._keys.get_key(key.cache_salt)
-        plaintext = AESGCM(dek).decrypt(
-            blob[1:_HDR_LEN],
-            blob[_HDR_LEN:frame_end],
-            _associated_data(key.identity),
-        )
-        out[: len(plaintext)] = plaintext
+        try:
+            AESGCM(dek).decrypt_into(
+                blob[1:_HDR_LEN],
+                blob[_HDR_LEN:frame_end],
+                _associated_data(key.identity),
+                out,
+            )
+        except InvalidTag:
+            # cryptography < 51 leaves the unauthenticated plaintext in ``out``.
+            out[:] = bytes(plaintext_len)
+            raise
 
 
 def _create_aesgcm_serde(kwargs: dict[str, object]) -> SerdeProcessor:
@@ -194,7 +201,15 @@ def _create_aesgcm_serde(kwargs: dict[str, object]) -> SerdeProcessor:
         ValueError: On an unsupported ``key_provider`` / ``aes_bits``, or an
             empty ``master_key_path``.
         OSError: If ``master_key_path`` is set but cannot be read.
+        RuntimeError: If the installed ``cryptography`` is too old.
     """
+    # The documented accelerator installs use --no-deps, so pip may not have
+    # applied the version in requirements/common.txt.
+    if not hasattr(AESGCM, "encrypt_into"):
+        raise RuntimeError(
+            "aesgcm serde: the installed cryptography is too old; "
+            "run: pip install 'cryptography>=50'"
+        )
     provider_name = str(kwargs.get("key_provider", "hkdf"))
     aes_bits = int(kwargs.get("aes_bits", 128))  # type: ignore[call-overload]
     if aes_bits not in _SUPPORTED_AES_BITS:
