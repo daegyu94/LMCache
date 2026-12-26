@@ -259,6 +259,29 @@ def test_shrink_goes_sticky_and_remembers_the_stale_locked_range():
 
 
 @requires_vllm
+@pytest.mark.parametrize("shrink", [False, True])
+def test_held_back_tail_is_released_once(shrink: bool):
+    """Polling a full-prompt hit again must not release its last chunk twice.
+
+    vLLM polls again when it cannot allocate blocks. L1 read locks are
+    anonymous counts, so a second release would drop another reader's lock.
+    """
+    connector, adapter, request, tracker = _shrink_connector(covered_chunks=2)
+    connector._prefix_replay_tokens = CHUNK_SIZE
+    full = 8 * CHUNK_SIZE
+    adapter.check_lookup_result.return_value = full
+
+    connector.get_num_new_matched_tokens(request, 2 * CHUNK_SIZE)
+    assert tracker.pending_free_ranges == [(full - CHUNK_SIZE, full)]
+
+    # A smaller APC hit abandons the lookup, whose whole range is then freed.
+    connector.get_num_new_matched_tokens(request, 0 if shrink else 2 * CHUNK_SIZE)
+
+    expected = (2 * CHUNK_SIZE, full) if shrink else (full - CHUNK_SIZE, full)
+    assert tracker.pending_free_ranges == [expected]
+
+
+@requires_vllm
 def test_no_shrink_when_apc_hit_still_covers_the_boundary():
     """An APC hit at or above the frozen boundary is not a shrink."""
     connector, adapter, request, tracker = _shrink_connector()

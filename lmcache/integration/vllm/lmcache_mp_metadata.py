@@ -138,6 +138,10 @@ class LMCacheMPRequestTracker:
     # Lock ranges left by abandoned lookups, released with the next FREE.
     pending_free_ranges: list[tuple[int, int]] = field(default_factory=list)
 
+    # How many leading entries of ``pending_free_ranges`` come from abandoned
+    # lookups; the rest is what the current lookup's hit holds back.
+    num_abandoned_ranges: int = 0
+
     mm_adjusted_prompt_ids: list[int] = field(default_factory=list)
 
     # Packed prefix of the logical token sequence, grown in place. A request
@@ -178,6 +182,7 @@ class LMCacheMPRequestTracker:
         self.apc_covered_tokens = 0
         self.need_full_lookup = False
         self.pending_free_ranges = []
+        self.num_abandoned_ranges = 0
         self.state = LMCacheMPRequestState.PREFETCHING
         self.packed_tokens = bytearray()
         self.mm_adjusted_prompt_ids = []

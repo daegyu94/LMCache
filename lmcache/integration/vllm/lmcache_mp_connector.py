@@ -1635,6 +1635,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             * self._hit_alignment_tokens
         )
 
+        # An earlier poll of this lookup may have held back the end of its hit.
+        # Drop that range: it is derived again below and must be freed once.
+        del tracker.pending_free_ranges[tracker.num_abandoned_ranges :]
+
         # APC shrank below the frozen boundary: stop skipping (sticky),
         # remember the abandoned lookup's locked range for the next FREE,
         # and re-look-up the full prefix in the same scheduler step.
@@ -1651,6 +1655,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             )
             if ret > tracker.apc_covered_tokens:
                 tracker.pending_free_ranges.append((tracker.apc_covered_tokens, ret))
+                tracker.num_abandoned_ranges += 1
             self.scheduler_adapter.cleanup_lookup_result(request.request_id)
             tracker.need_full_lookup = True
             tracker.lookup_started_at = None
@@ -1846,6 +1851,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                     extra_ranges=tuple(tracker.pending_free_ranges),
                 )
                 tracker.pending_free_ranges = []
+                tracker.num_abandoned_ranges = 0
                 logger.debug(
                     "Free locks of tokens %d-%d since it is cached by vLLM.",
                     0,
