@@ -148,14 +148,21 @@ def test_broken_run_is_rejected(
 
 
 @pytest.mark.parametrize(
-    ("on_main", "on_peer", "accepted"), [(4, 4, True), (4, 0, False), (0, 4, False)]
+    ("threshold", "on_main", "on_peer", "accepted"),
+    [
+        pytest.param(1.0, 4, 4, True, id="copied-below-the-threshold"),
+        pytest.param(1.0, 0, 4, False, id="moved-below-the-threshold"),
+        pytest.param(0.0, 0, 4, True, id="moved-above-the-threshold"),
+        pytest.param(0.0, 4, 4, False, id="copied-above-the-threshold"),
+        pytest.param(1.0, 4, 0, False, id="not-sent"),
+    ],
 )
-def test_a_prompt_that_names_the_peer_must_be_on_both_servers(
-    on_main: int, on_peer: int, accepted: bool
+def test_a_prompt_that_names_the_peer_is_copied_or_moved_by_usage(
+    threshold: float, on_main: int, on_peer: int, accepted: bool
 ) -> None:
     fill, _ = _healthy_run()
     row = dataclasses.replace(
         fill[-1], main_objects_added=on_main, peer_objects_added=on_peer
     )
 
-    assert (p2p_write_verify.verify_copy(row) == []) is accepted
+    assert (p2p_write_verify.verify_copy(row, threshold) == []) is accepted

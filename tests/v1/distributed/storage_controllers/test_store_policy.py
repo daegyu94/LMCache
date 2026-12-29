@@ -7,6 +7,7 @@ Tests are written against the StorePolicy contract defined in store_policy.py.
 
 # Standard
 from typing import cast
+from unittest.mock import MagicMock
 
 # Third Party
 import pytest
@@ -21,11 +22,13 @@ from lmcache.v1.distributed.api import (
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConfig
 from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
+from lmcache.v1.distributed.storage_controllers import p2p_store_policy
 from lmcache.v1.distributed.storage_controllers.store_policy import (
     DefaultStorePolicy,
     create_store_policy,
 )
 from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
+from lmcache.v1.mp_observability.event import EventType
 
 # =============================================================================
 # Helpers
@@ -161,11 +164,13 @@ def make_peer_descriptor(
     write_enabled: bool = True,
     threshold: float = 0.7,
     instance_id: str | None = None,
+    rpc_address: str | None = None,
+    transfer_address: str | None = None,
 ) -> L2AdapterDescriptor:
     """Create the descriptor of a P2P adapter for one peer."""
     config = P2PL2AdapterConfig(
-        peer_mq_server_url=f"tcp://peer{index}:5555",
-        peer_transfer_channel_server_url=f"peer{index}:7600",
+        peer_mq_server_url=f"grpc://{rpc_address or f'10.0.0.{index}:5555'}",
+        peer_transfer_channel_server_url=transfer_address or f"10.0.0.{index}:7600",
         write_enabled=write_enabled,
         write_l1_usage_threshold=threshold,
         peer_instance_id=f"node{index}" if instance_id is None else instance_id,
@@ -281,6 +286,60 @@ class TestP2PStorePolicyTargets:
         targets = policy.select_store_targets([named, other], [make_peer_descriptor(0)])
 
         assert targets == {0: [named, other]}
+
+    def test_peer_can_be_named_by_its_ip(self):
+        policy = make_p2p_policy(used_bytes=0)
+        key = make_object_key(0, "10.0.0.1")
+        adapters = [make_peer_descriptor(0), make_peer_descriptor(1)]
+
+        assert policy.select_store_targets([key], adapters) == {1: [key]}
+
+    def test_ip_of_a_restarted_peer_means_its_new_instance(self):
+        """The old instance stays listed for a while after a restart, with an
+        older adapter index. The RPC port changes, the transfer address is
+        configured and stays."""
+        policy = make_p2p_policy(used_bytes=0)
+        key, url = make_object_key(0, "10.0.0.9"), "10.0.0.9:7600"
+        adapters = [
+            make_peer_descriptor(4, rpc_address="10.0.0.9:46003", transfer_address=url),
+            make_peer_descriptor(3, rpc_address="10.0.0.9:32891", transfer_address=url),
+        ]
+
+        assert policy.select_store_targets([key], adapters) == {4: [key]}
+
+    def test_ip_shared_by_two_servers_names_neither(self):
+        """The IP does not say which one; their instance ids still do."""
+        policy = make_p2p_policy(used_bytes=0)
+        by_ip, by_id = make_object_key(0, "10.0.0.9"), make_object_key(1, "node1")
+        adapters = [
+            make_peer_descriptor(0, rpc_address="10.0.0.9:5555"),
+            make_peer_descriptor(1, rpc_address="10.0.0.9:5556"),
+        ]
+
+        targets = policy.select_store_targets([by_ip, by_id], adapters)
+
+        assert targets == {1: [by_id]}
+
+    @pytest.mark.parametrize("peers", [[], [0]], ids=["no-peer", "other-peer"])
+    def test_keys_that_name_no_usable_peer_are_reported(
+        self, peers: list[int], monkeypatch: pytest.MonkeyPatch
+    ):
+        """One event lists them; keys without a name or with a known one are
+        not reported."""
+        bus = MagicMock()
+        monkeypatch.setattr(p2p_store_policy, "get_event_bus", lambda: bus)
+        policy = make_p2p_policy(used_bytes=0)
+        gone = [make_object_key(0, "gone"), make_object_key(1, "10.9.9.9")]
+        adapters = [make_peer_descriptor(i) for i in peers]
+        known = [make_object_key(2, f"node{i}") for i in peers]
+
+        policy.select_store_targets([*gone, *known, make_object_key(3)], adapters)
+        policy.select_store_targets([*known, make_object_key(3)], adapters)
+
+        (call,) = bus.publish.call_args_list
+        event = call.args[0]
+        assert event.event_type == EventType.P2P_STORE_TO_UNMATCHED
+        assert event.metadata == {"keys": gone}
 
     @pytest.mark.parametrize("store_to", ["gone", "node1", 7, ["node0"]])
     def test_keys_that_name_no_usable_peer_stay_local(self, store_to: object):

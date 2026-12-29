@@ -319,6 +319,7 @@ sum(rate(lmcache_mp_lookup_early_exit_requests_total[5m])) by (reason)
 | OTel metric name | Prometheus name | Type | Source event | Calculation | Tags |
 |---|---|---|---|---|---|
 | `lmcache_mp.l2_prefetch_failure` | `lmcache_mp_l2_prefetch_failure_chunks_total` | Counter | `L2_PREFETCH_FAILED` | `+count` per `(reason, model_name)` bucket | `reason` ∈ {`l1_oom`, `not_found`}, `model_name` |
+| `lmcache_mp.p2p_store_to_unmatched` | `lmcache_mp_p2p_store_to_unmatched_chunks_total` | Counter | `P2P_STORE_TO_UNMATCHED` | `+count` per `model_name` | `model_name` |
 
 **What it answers:** For keys L2 reported present at lookup but failed to land in L1: was L1 full (`l1_oom`), or did the adapter fail to produce the data (`not_found`)?
 

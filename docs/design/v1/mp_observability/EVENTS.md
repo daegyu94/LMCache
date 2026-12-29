@@ -152,6 +152,7 @@ counters in [METRICS.md](METRICS.md#l2-failure-metrics-health-monitoring).
 | EventType | Metadata keys | Types | Vocabulary |
 |---|---|---|---|
 | `L2_PREFETCH_FAILED` | `reason`, `keys` | `str`, `list[ObjectKey]` | `reason` ∈ {`l1_oom`, `l1_contended`, `not_found`} |
+| `P2P_STORE_TO_UNMATCHED` | `keys` | `list[ObjectKey]` | Published by `P2PStorePolicy` for keys whose request names a peer (`lmcache.p2p.store_to`) that matches no write-enabled peer. |
 
 Producers (all in `PrefetchController`):
 - `reason=l1_oom` — emitted when `reserve_write` of a load's L1 staging buffer returns `OUT_OF_MEMORY`. The affected cells drop their L2 lock and the request is re-planned on what was reserved.

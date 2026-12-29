@@ -249,7 +249,7 @@ server:
 
    {
      "model": "<model>", "prompt": "...", "max_tokens": 1,
-     "kv_transfer_params": {"lmcache.p2p.store_to": "<decode instance id>"}
+     "kv_transfer_params": {"lmcache.p2p.store_to": "<decode instance id or IP>"}
    }
 
 The prefill server copies each chunk to that node as soon as the engine has
@@ -264,10 +264,15 @@ while prefill is still running.
   completely full, and ``--l2-prefetch-policy retain`` to keep prefixes read
   from peers or L2. The server logs a warning about each of these two values at
   startup; both are expected here.
-* The name must be an instance id that the coordinator lists. Any other name is
-  ignored without an error, and the decode node reads as usual. To check that
-  copies arrive, watch ``lmcache_mp_l1_staging_bytes`` on the decode server
-  during a prefill.
+* Name the decode server by its instance id or by its IP, both as the
+  coordinator's ``/instances`` lists them. The default instance id is random
+  and changes on every restart, so the IP is easier for a router that only
+  knows the pod. When several LMCache servers share one IP, use the instance id.
+* Any other name is ignored: the request succeeds and the decode node reads as
+  usual. The prefill server counts these chunks in
+  ``lmcache_mp_p2p_store_to_unmatched_chunks_total``; if it grows, check the
+  name. To see copies arrive, watch ``lmcache_mp_l1_staging_bytes`` on the
+  decode server during a prefill.
 * This works with the vLLM connector. The SGLang and TensorRT-LLM integrations
   do not pass the name on, and with ``lmcache.mp.lazy_offload`` the engine
   stores too late for the KV to arrive during prefill.

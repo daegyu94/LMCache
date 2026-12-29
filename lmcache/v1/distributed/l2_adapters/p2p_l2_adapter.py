@@ -143,8 +143,8 @@ class P2PL2AdapterConfig(PeerL2AdapterConfigBase):
     - read_ttl_s: the L1 read-lock TTL, the same on every node; how long the
       peer keeps a looked-up object locked. The P2P controller sets it from
       the local L1.
-    - peer_instance_id: the peer's instance id, which a request names to have
-      its KV stored there. The P2P controller sets it.
+    - peer_instance_id: the peer's instance id, which a request can name to
+      have its KV stored there. The P2P controller sets it.
     """
 
     def __init__(

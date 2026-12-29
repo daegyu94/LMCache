@@ -229,9 +229,9 @@ Failure & Health Counters
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Health-monitoring counters emitted on the dedicated ``lmcache_mp.health``
-OTel meter. Driven by the ``L1FailureMetricsSubscriber`` and
-``L2FailureMetricsSubscriber``, which are registered automatically when
-metrics are enabled. All three counters carry ``model_name`` (extracted
+OTel meter. Driven by the ``L1FailureMetricsSubscriber``,
+``L2FailureMetricsSubscriber`` and ``P2PStoreMetricsSubscriber``, which are registered automatically when
+metrics are enabled. All counters carry ``model_name`` (extracted
 from each ``ObjectKey``) so operators can slice per-model on the
 Prometheus ``/metrics`` endpoint.
 
@@ -267,6 +267,11 @@ Prometheus ``/metrics`` endpoint.
        ``model_name``. ``l1_oom`` means L1 had no room to receive the
        prefetched object; ``not_found`` means the adapter returned no
        data despite a positive lookup (e.g. concurrent delete).
+   * - ``lmcache_mp.p2p_store_to_unmatched``
+     - Counter
+     - Chunks that were not sent to the peer their request named in
+       ``lmcache.p2p.store_to``, because the name matches no known peer.
+       Tagged by ``model_name``. See :doc:`../p2p_deployment`.
 
 A ``reason=serde_failure`` value will be added to ``l2_prefetch_failure``
 as an additive, non-breaking extension once L2 adapters distinguish

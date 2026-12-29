@@ -66,6 +66,7 @@ class EventType(Enum):
 
     # L2 failure events (L1/L2 health monitoring)
     L2_PREFETCH_FAILED = "l2.prefetch.failed"
+    P2P_STORE_TO_UNMATCHED = "p2p.store_to.unmatched"
 
     # MP Server request-level events (start/end pairs)
     MP_STORE_START = "mp.store.start"

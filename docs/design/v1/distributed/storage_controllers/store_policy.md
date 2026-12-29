@@ -88,12 +88,14 @@ disaggregated prefill the router does: it picked the decode node. The prefill
 request carries that node's instance id in `kv_transfer_params`:
 
 ```json
-{"kv_transfer_params": {"lmcache.p2p.store_to": "<decode instance id>"}}
+{"kv_transfer_params": {"lmcache.p2p.store_to": "<decode instance id or IP>"}}
 ```
 
 `lmcache.*` entries already travel from the engine connector to
 `ObjectKey.extra_attributes`, so the policy reads the name from each key and
-matches it with `P2PL2AdapterConfig.peer_instance_id`. No request message
+matches it with `P2PL2AdapterConfig.peer_instance_id`, then with the host of
+`peer_mq_server_url`. The IP form serves routers that know the decode pod but
+not its instance id, which is random by default. No request message
 changes. Without `--enable-p2p-write` the name has no effect: a request cannot
 make a server write into a peer when its operator did not allow it.
 
@@ -106,9 +108,15 @@ make a server write into a peer when its operator did not allow it.
   node evict objects that may live nowhere else. The usage is read when the
   store completes, so an object is dropped only if space is short at that time.
 - A name that matches no write-enabled peer (not discovered yet, gone, or a
-  typo) leaves the key local. The usage rule does not apply to it: on the named
-  node itself the node's own name matches no peer, and KV that was just copied
-  there must not move on when that node runs full.
+  typo) leaves the key local and is reported as `P2P_STORE_TO_UNMATCHED`. The
+  usage rule does not apply to such a key: on the named node itself the node's
+  own name matches no peer, and KV that was just copied there must not move on
+  when that node runs full. If that node also has `--enable-p2p-write`, it
+  reports those keys too.
+- An IP that two servers share matches neither. Two entries with the same
+  transfer address (`--p2p-advertise-url`) are one server before and after a
+  restart; the newer one is used. The RPC port cannot tell this: it changes on
+  a restart.
 
 The engine stores a long prompt chunk by chunk while it computes the rest, so
 most chunks can reach the decode node before prefill ends. Nothing
